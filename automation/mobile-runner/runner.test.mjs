@@ -258,13 +258,46 @@ test('only the submission is repeated, without staging, provisioning or signing 
   assert.equal(phases.length, 9)
 })
 
+test('only the matching iOS review receives demo credentials and notes, including on an update', async t => {
+  const { env, cfg, tools, run } = fixture(t)
+  cfg.platform = 'ios'
+  Object.assign(env, { APPLE_DEMO_USER: 'demo', APPLE_DEMO_PASSWORD: 'dummy', APPLE_REVIEW_NOTES: 'demo instructions',
+    APPLE_SHARED_METADATA: 'true', APPLE_TEAM_ID: 'test', MOBILE_IOS_SIGNING: 'p12',
+    IOS_DISTRIBUTION_PASSWORD: 'test', IOS_DISTRIBUTION_ID: 'test', IOS_DISTRIBUTION_P12_BASE64: 'test',
+    IOS_PROFILE_KEY_ID: 'test', IOS_PROFILE_ISSUER_ID: 'test', IOS_PROFILE_KEY_BASE64: 'profile-only',
+    ASC_KEY_ID: 'key', ASC_ISSUER_ID: 'issuer', ASC_KEY_BASE64: 'test' })
+  const exec = tools.exec
+  let delivery = 'review', reviews = 0
+  tools.plan = () => ({ delivery, initial: false, autoPublish: false })
+  tools.exec = (cmd, args, options) => {
+    exec(cmd, args, options)
+    const send = args[3] === 'submit_app'
+    if (send) {
+      reviews++
+      assert.equal(options.env.APPLE_SHARED_METADATA, 'true')
+    }
+    const allowed = send && delivery === 'review' && env.APPLE_DEMO_BUNDLE === cfg.bundle
+    for (const name of ['APPLE_DEMO_BUNDLE', 'APPLE_DEMO_USER', 'APPLE_DEMO_PASSWORD', 'APPLE_REVIEW_NOTES'])
+      assert.equal(options.env[name], allowed ? env[name] : undefined)
+  }
+  writeFileSync(join(env.RUNNER_TEMP, 'studio-apple.json'), JSON.stringify({ appleId: '12345', firstUploaded: true }))
+  for (const target of [undefined, 'org.example.different', cfg.bundle]) {
+    env.APPLE_DEMO_BUNDLE = target
+    assert.equal((await run()).status, 'submitted')
+  }
+  delivery = 'internal'
+  assert.equal((await run()).status, 'testing')
+  assert.equal(reviews, 4)
+})
+
 test('the Actions workflow uploads only sealed ciphertext and never invokes the test suites', () => {
   const text = readFileSync(new URL('../../.github/workflows/mobile-release.yml', import.meta.url), 'utf8')
   const [pack, send] = text.split('\n  submit:\n')
   assert.ok(send)
   assert.match(pack, /actions\/upload-artifact@\w+/)
   assert.match(pack, /sealed\/\*\.bin/)
-  assert.doesNotMatch(pack, /PLAY_SERVICE_ACCOUNT_JSON|ASC_KEY_BASE64|output\/\*\.(ipa|aab)/)
+  assert.doesNotMatch(pack, /PLAY_SERVICE_ACCOUNT_JSON|ASC_KEY_BASE64|APPLE_DEMO_|output\/\*\.(ipa|aab)/)
+  assert.match(send, /APPLE_DEMO_BUNDLE: .*secrets.APPLE_DEMO_BUNDLE/)
   assert.match(send, /needs: build/)
   assert.match(send, /actions\/download-artifact@\w+/)
   assert.match(send, /artifact-ids: .*needs.build.outputs.artifact/)

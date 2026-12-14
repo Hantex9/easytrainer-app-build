@@ -146,8 +146,11 @@ export async function submit(env, tools) {
     if (response.issue === 'first_upload') return archive(cfg, env, tools, action('first_upload'))
     return { ...result, ...response }
   }
+  // Credentials for one product must not follow another app sharing its team.
+  const demo = !android && delivery === 'review' && env.APPLE_DEMO_BUNDLE === cfg.bundle
+    ? ['APPLE_DEMO_BUNDLE', 'APPLE_DEMO_USER', 'APPLE_DEMO_PASSWORD', 'APPLE_REVIEW_NOTES'] : []
   lane('submit_app', android ? ['PLAY_SERVICE_ACCOUNT_JSON', 'PLAY_MANAGED_PUBLISHING'] :
-    [...apiKey, 'APPLE_SHARED_METADATA', 'APPLE_DEMO_USER', 'APPLE_DEMO_PASSWORD', 'APPLE_REVIEW_NOTES'])
+    [...apiKey, 'APPLE_SHARED_METADATA', ...demo])
   if (android) {
     const play = JSON.parse(readFileSync(join(dir, 'studio-play.json')))
     if (play.issue === 'prepare_listing') return action(play.issue)

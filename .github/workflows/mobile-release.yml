@@ -237,6 +237,7 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID || (github.event.repository.private && vars.ASC_KEY_ID || '') }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID || (github.event.repository.private && vars.ASC_ISSUER_ID || '') }}
           ASC_KEY_BASE64: ${{ secrets.ASC_KEY_BASE64 }}
+          APPLE_DEMO_BUNDLE: ${{ secrets.APPLE_DEMO_BUNDLE }}
           APPLE_DEMO_USER: ${{ secrets.APPLE_DEMO_USER }}
           APPLE_DEMO_PASSWORD: ${{ secrets.APPLE_DEMO_PASSWORD }}
           APPLE_REVIEW_NOTES: ${{ secrets.APPLE_REVIEW_NOTES }}
