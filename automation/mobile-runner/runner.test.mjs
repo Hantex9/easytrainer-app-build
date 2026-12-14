@@ -1,0 +1,175 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, existsSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
+import { build } from './build.mjs'
+import { checkout } from './checkout.mjs'
+
+function directory(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'runner-test-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+test('source checkout pins one protected revision across a moving branch without revealing credentials', async t => {
+  const cwd = directory(t)
+  const project = join(cwd, 'private')
+  const env = {
+    PATH: process.env.PATH, HOME: cwd, GITHUB_WORKSPACE: cwd, RUNNER_TEMP: cwd, GITHUB_REPOSITORY: 'owner/public',
+    MOBILE_SOURCE_REPOSITORY: 'owner/private', MOBILE_SOURCE_TOKEN: 'dummy-credential', MOBILE_SOURCE_BRANCH: 'stable',
+    GITHUB_RUN_ID: '42', RELEASE_ID: 'daa8c673-6978-4688-870b-d3802316b656',
+    MOBILE_CI_TOKEN: 'synthetic'.repeat(4), MOBILE_API_URL: 'https://example.org/studio',
+  }
+  const git = (...args) => execFileSync('git', args, { cwd: project, env: { PATH: env.PATH, HOME: cwd }, stdio: 'ignore' })
+  mkdirSync(project)
+  git('init', '-b', 'stable')
+  const include = ['frontend/android/app/build.gradle', 'frontend/ios/App/Info.plist', 'frontend/package-lock.json',
+    'frontend/native-runtime.json', 'frontend/public/easytrainer-512.png', 'scripts/mobile/release.mjs',
+    'fastlane/Fastfile', 'fastlane/store/common/rating.json']
+  const exclude = ['api/server.js', 'data/db.json', 'frontend/.env', 'frontend/public/home.png', 'fastlane/metadata/home.txt']
+  for (const file of [...include, ...exclude]) {
+    const path = join(project, file)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, 'test')
+  }
+  git('add', '.')
+  git('-c', 'user.email=test@example.org', '-c', 'user.name=Test', 'commit', '-m', 'test')
+  const pinned = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: project, encoding: 'utf8' }).trim()
+  git('-c', 'user.email=test@example.org', '-c', 'user.name=Test', 'commit', '--allow-empty', '-m', 'later')
+  const run = (binary, args, options) => {
+    assert.equal(binary, 'git')
+    assert.ok(!JSON.stringify(args).includes(env.MOBILE_SOURCE_TOKEN))
+    assert.ok(!options.env.MOBILE_SOURCE_TOKEN)
+    assert.ok(!options.env.MOBILE_CI_TOKEN)
+    if (args[0] === 'clone') {
+      assert.equal(args.at(-2), 'https://github.com/owner/private.git')
+      args[args.length - 2] = pathToFileURL(project).href
+    }
+    return execFileSync(binary, args, options)
+  }
+  let head
+  const request = async (url, opts) => {
+    assert.equal(url, 'https://example.org/studio/api/studio/mobile/source')
+    assert.equal(opts.headers.Authorization, 'Bearer ' + env.MOBILE_CI_TOKEN)
+    assert.equal(opts.redirect, 'error')
+    const body = JSON.parse(opts.body)
+    head = body.sha
+    assert.notEqual(head, pinned)
+    assert.deepEqual(body, { sha: head, id: env.RELEASE_ID, runUrl: 'https://github.com/owner/public/actions/runs/42' })
+    return Response.json({ sha: pinned })
+  }
+  for (const patch of [{ MOBILE_SOURCE_BRANCH: '--upload-pack' }, { MOBILE_SOURCE_REPOSITORY: 'owner/public' }])
+    await assert.rejects(checkout({ ...env, ...patch }, run, request), /Invalid source/)
+  await checkout(env, run, request)
+  assert.equal(readFileSync(join(cwd, 'source-commit'), 'utf8'), pinned)
+  assert.ok(!readFileSync(join(cwd, 'source/.git/config'), 'utf8').includes('AUTHORIZATION'))
+  for (const file of include) assert.ok(existsSync(join(cwd, 'source', file)), file)
+  for (const file of exclude) assert.ok(!existsSync(join(cwd, 'source', file)), file)
+  const second = directory(t)
+  await checkout({ ...env, RUNNER_TEMP: second, GITHUB_WORKSPACE: second }, run, async () => Response.json({ sha: head }))
+  assert.equal(readFileSync(join(second, 'source-commit'), 'utf8'), head)
+  const third = directory(t)
+  await assert.rejects(checkout({ ...env, RUNNER_TEMP: third, GITHUB_WORKSPACE: third }, run,
+    async () => Response.json({ sha: 'f'.repeat(40) })))
+  assert.ok(!existsSync(join(third, 'source-commit')))
+})
+
+function fixture(t) {
+  const dir = directory(t)
+  const env = {
+    RUNNER_TEMP: dir, GITHUB_OUTPUT: join(dir, 'output'), MOBILE_PUBLIC_RUNNER: 'true',
+    MOBILE_CI_TOKEN: 'hidden', MOBILE_ARCHIVE_REPOSITORY: 'owner/archive', MOBILE_ARCHIVE_TOKEN: 'hidden',
+    ANDROID_KEY_ALIAS: 'key', ANDROID_KEYSTORE_BASE64: 'test', ANDROID_STORE_PASSWORD: 'pass', ANDROID_KEY_PASSWORD: 'pass',
+    PLAY_SERVICE_ACCOUNT_JSON: 'private',
+  }
+  const cfg = { platform: 'android', bundle: 'org.example.phone' }
+  const phases = []
+  const tools = {
+    plan: () => ({ delivery: 'review', autoPublish: false, initial: true }),
+    privateArchive: async () => { phases.push('archive') },
+    release: async name => { phases.push(name); return 'google-services.json' },
+    exec: (binary, args, { stdio, env }) => {
+      assert.equal(binary, 'bundle')
+      assert.equal(stdio, 'ignore')
+      for (const key of ['MOBILE_CI_TOKEN', 'MOBILE_ARCHIVE_TOKEN', 'PLAY_FIRST_UPLOAD_TOKEN', 'MOBILE_SOURCE_TOKEN'])
+        assert.ok(!(key in env))
+      const step = args[1] === 'node' ? 'stage' : args[3]
+      assert.equal(!!env.ANDROID_STORE_PASSWORD, cfg.platform === 'android' && step === 'package_app')
+      assert.equal(!!env.PLAY_SERVICE_ACCOUNT_JSON, cfg.platform === 'android' && step === 'submit_app')
+      assert.equal(!!env.FASTLANE_SESSION, step === 'provision')
+      assert.equal(!!env.ASC_KEY_BASE64, cfg.platform === 'ios' && step === 'submit_app')
+      phases.push(step)
+    },
+  }
+  function run() {
+    writeFileSync(join(dir, 'studio-release.json'), JSON.stringify(cfg))
+    return build(env, tools)
+  }
+  return { env, cfg, tools, phases, run }
+}
+
+test('a first manual upload always has a private copy and never publishes to public Actions', async t => {
+  const { env, tools, phases, run } = fixture(t)
+  delete env.MOBILE_ARCHIVE_TOKEN
+  assert.equal((await run()).issue, 'private_archive')
+  assert.deepEqual(phases, [])
+  env.MOBILE_ARCHIVE_TOKEN = 'hidden'
+  assert.equal((await run()).issue, 'first_upload')
+  assert.deepEqual(phases, ['firebase', 'stage', 'package_app', 'verify', 'archive'])
+  assert.ok(!existsSync(env.GITHUB_OUTPUT))
+  tools.privateArchive = async () => { throw Error('archive unavailable') }
+  assert.equal((await run()).issue, 'private_archive')
+})
+
+test('inconclusive first upload retains both binaries and does not retry', async t => {
+  const { env, tools, phases, run } = fixture(t)
+  Object.assign(env, { PLAY_FIRST_UPLOAD_URL: 'https://example.org/', PLAY_FIRST_UPLOAD_TOKEN: 'test', PLAY_MANAGED_PUBLISHING: 'true' })
+  tools.firstPlay = async () => { phases.push('first'); throw Error('unknown outcome') }
+  assert.equal((await run()).issue, 'first_upload')
+  assert.deepEqual(phases.slice(-2), ['first', 'archive'])
+  env.MOBILE_PUBLIC_RUNNER = 'false'
+  tools.firstPlay = async () => ({ issue: 'first_upload' })
+  assert.equal((await run()).issue, 'first_upload')
+  assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), 'archive=true\n')
+  tools.firstPlay = async () => ({ issue: 'prepare_listing', firstUploaded: true })
+  assert.deepEqual(await run(), { delivery: 'review', issue: 'prepare_listing', firstUploaded: true })
+  assert.ok(!phases.includes('submit_app'))
+})
+
+test('updates require managed publishing and a valid snapshot immediately before upload', async t => {
+  const { env, tools, phases, run } = fixture(t)
+  tools.plan = () => ({ delivery: 'review', autoPublish: false, initial: false })
+  assert.equal((await run()).issue, 'configure_delivery')
+  env.PLAY_MANAGED_PUBLISHING = 'true'
+  await assert.rejects(run(), /studio-play.json/)
+  const receipt = join(env.RUNNER_TEMP, 'studio-play.json')
+  writeFileSync(receipt, JSON.stringify({ issue: 'prepare_listing' }))
+  assert.equal((await run()).issue, 'prepare_listing')
+  writeFileSync(receipt, JSON.stringify({ status: 'testing' }))
+  await assert.rejects(run(), /Missing upload receipt/)
+  writeFileSync(receipt, JSON.stringify({ status: 'submitted' }))
+  phases.length = 0
+  assert.deepEqual(await run(), { delivery: 'review', status: 'submitted', firstUploaded: true })
+  assert.deepEqual(phases, ['firebase', 'stage', 'package_app', 'verify', 'submit_app'])
+  tools.release = async stage => { if (stage === 'verify') throw Error('cancelled') }
+  await assert.rejects(run(), /cancelled/)
+  assert.equal(phases.at(-1), 'package_app')
+})
+
+test('iOS provisioning is explicit and credentials are limited to individual lanes', async t => {
+  const { env, cfg, phases, run } = fixture(t)
+  cfg.platform = 'ios'
+  for (const key of ['APPLE_TEAM_ID', 'MATCH_PASSWORD', 'MATCH_GIT_URL', 'MATCH_GIT_BASIC_AUTHORIZATION',
+    'MATCH_BOOTSTRAP_AUTHORIZATION', 'ASC_KEY_ID', 'ASC_ISSUER_ID', 'ASC_KEY_BASE64']) env[key] = 'test'
+  env.MOBILE_APPLE_BOOTSTRAP = 'true'
+  assert.equal((await run()).issue, 'apple_session')
+  phases.length = 0
+  for (const key of ['PRODUCE_USERNAME', 'FASTLANE_SESSION', 'FASTLANE_PASSWORD', 'FASTLANE_ITC_TEAM_ID']) env[key] = 'test'
+  writeFileSync(join(env.RUNNER_TEMP, 'studio-provision.json'), JSON.stringify({ appleId: '12345' }))
+  writeFileSync(join(env.RUNNER_TEMP, 'studio-apple.json'), JSON.stringify({ appleId: '12345', firstUploaded: true, issue: 'prepare_listing' }))
+  assert.deepEqual(await run(), { delivery: 'review', firstUploaded: true, appleId: '12345', issue: 'prepare_listing' })
+  assert.deepEqual(phases, ['stage', 'verify', 'provision', 'package_app', 'verify', 'submit_app'])
+})

@@ -1,0 +1,167 @@
+name: easyTrainer mobile release
+run-name: Mobile ${{ inputs.platform }} · ${{ github.run_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: Release UUID assigned by easyTrainer
+        type: string
+        required: true
+      platform:
+        description: Store platform
+        type: choice
+        options: [android, ios]
+        required: true
+      bundle:
+        description: Bundle identifier for private workflows only
+        type: string
+        required: false
+      signing_profile:
+        description: Optional opaque signing environment identifier
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-${{ inputs.release_id }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: >-
+      !github.event.repository.fork &&
+      github.ref == format('refs/heads/{0}', vars.MOBILE_RELEASE_BRANCH || github.event.repository.default_branch) &&
+      ((github.event.repository.private && inputs.bundle != '') ||
+      (!github.event.repository.private && inputs.bundle == '' && vars.MOBILE_PROJECT_BUILDER == 'true'))
+    runs-on: ${{ inputs.platform == 'ios' && 'macos-26' || 'ubuntu-latest' }}
+    timeout-minutes: 120
+    environment: >-
+      ${{ inputs.signing_profile != '' && format('mobile-{0}-{1}', inputs.signing_profile, inputs.platform) ||
+      github.event.repository.private && vars.MOBILE_ISOLATE_BUNDLES == 'true' && format('mobile-{0}-{1}', inputs.bundle, inputs.platform) ||
+      format('mobile-{0}', inputs.platform) }}
+    env:
+      PLATFORM: ${{ inputs.platform }}
+      BUNDLE: ${{ inputs.bundle }}
+      RELEASE_ID: ${{ inputs.release_id }}
+      MOBILE_SIGNING_PROFILE: ${{ inputs.signing_profile }}
+      MOBILE_PROJECT_ROOT: ${{ github.event.repository.private && '.' || 'source' }}
+      MOBILE_PUBLIC_RUNNER: ${{ !github.event.repository.private }}
+      FASTLANE_SKIP_UPDATE_CHECK: '1'
+      FASTLANE_OPT_OUT: '1'
+      CAPACITOR_DISABLE_STATS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Require a protected run without debug tracing
+        env:
+          TRACE: ${{ runner.debug }}
+        run: test "$TRACE" != 1
+      - name: Fetch the shared release revision from the protected project
+        if: env.MOBILE_PUBLIC_RUNNER == 'true'
+        env:
+          MOBILE_SOURCE_REPOSITORY: ${{ secrets.MOBILE_SOURCE_REPOSITORY }}
+          MOBILE_SOURCE_TOKEN: ${{ secrets.MOBILE_SOURCE_TOKEN }}
+          MOBILE_SOURCE_BRANCH: ${{ secrets.MOBILE_SOURCE_BRANCH || vars.MOBILE_SOURCE_BRANCH || 'main' }}
+          MOBILE_CI_TOKEN: ${{ secrets.MOBILE_CI_TOKEN }}
+          MOBILE_API_URL: ${{ secrets.MOBILE_API_URL }}
+        run: node automation/mobile-runner/checkout.mjs
+      - name: Claim release and verify package, platform and HTTPS origin
+        id: claim
+        working-directory: ${{ env.MOBILE_PROJECT_ROOT }}
+        env:
+          MOBILE_CI_TOKEN: ${{ secrets.MOBILE_CI_TOKEN }}
+          MOBILE_API_URL: ${{ secrets.MOBILE_API_URL || (github.event.repository.private && vars.MOBILE_API_URL || '') }}
+        run: node scripts/mobile/release.mjs claim
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: '4.0'
+          bundler: 4.0.23
+          bundler-cache: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        if: inputs.platform == 'android'
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Install PNG tools
+        run: |
+          if ! command -v magick && ! command -v convert; then
+            if [ "$PLATFORM" = ios ]; then brew install imagemagick
+            else sudo apt-get update && sudo apt-get install -y imagemagick; fi
+          fi
+      - name: Install locked dependencies and test staging without credentials
+        working-directory: ${{ env.MOBILE_PROJECT_ROOT }}
+        run: |
+          export BUNDLE_GEMFILE="$PWD/fastlane/Gemfile"
+          export BUNDLE_PATH="$RUNNER_TEMP/gems"
+          echo "BUNDLE_GEMFILE=$BUNDLE_GEMFILE" >> "$GITHUB_ENV"
+          echo "BUNDLE_PATH=$BUNDLE_PATH" >> "$GITHUB_ENV"
+          BUNDLE_FROZEN=true bundle install --retry 2 > /dev/null 2>&1
+          node --test "$GITHUB_WORKSPACE/automation/mobile-runner/runner.test.mjs" > /dev/null 2>&1
+          node --test scripts/mobile/*.test.mjs > /dev/null 2>&1
+          bundle exec ruby fastlane/play_test.rb > /dev/null 2>&1
+          bundle exec ruby fastlane/apple_test.rb > /dev/null 2>&1
+      - name: Prepare, sign and deliver the phone and watch together
+        id: build
+        working-directory: ${{ env.MOBILE_PROJECT_ROOT }}
+        env:
+          MOBILE_CI_TOKEN: ${{ secrets.MOBILE_CI_TOKEN }}
+          MOBILE_API_URL: ${{ secrets.MOBILE_API_URL || (github.event.repository.private && vars.MOBILE_API_URL || '') }}
+          MOBILE_DELIVERY: ${{ vars.MOBILE_DELIVERY || 'artifact' }}
+          MOBILE_AUTO_PUBLISH: ${{ vars.MOBILE_AUTO_PUBLISH }}
+          MOBILE_ISOLATE_BUNDLES: ${{ github.event.repository.private && vars.MOBILE_ISOLATE_BUNDLES == 'true' }}
+          MOBILE_SIGNING_BUNDLE: ${{ secrets.MOBILE_SIGNING_BUNDLE || (github.event.repository.private && vars.MOBILE_SIGNING_BUNDLE || '') }}
+          MOBILE_ARCHIVE_REPOSITORY: ${{ secrets.MOBILE_ARCHIVE_REPOSITORY }}
+          MOBILE_ARCHIVE_TOKEN: ${{ secrets.MOBILE_ARCHIVE_TOKEN }}
+          GOOGLE_SERVICES_BASE64: ${{ secrets.GOOGLE_SERVICES_BASE64 }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          PLAY_FIRST_UPLOAD_URL: ${{ secrets.PLAY_FIRST_UPLOAD_URL }}
+          PLAY_FIRST_UPLOAD_TOKEN: ${{ secrets.PLAY_FIRST_UPLOAD_TOKEN }}
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          PLAY_MANAGED_PUBLISHING: ${{ vars.PLAY_MANAGED_PUBLISHING }}
+          MOBILE_APPLE_BOOTSTRAP: ${{ vars.MOBILE_APPLE_BOOTSTRAP }}
+          APPLE_SHARED_METADATA: ${{ vars.APPLE_SHARED_METADATA }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || (github.event.repository.private && vars.APPLE_TEAM_ID || '') }}
+          MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL || (github.event.repository.private && vars.MATCH_GIT_URL || '') }}
+          MATCH_GIT_BRANCH: ${{ secrets.MATCH_GIT_BRANCH || vars.MATCH_GIT_BRANCH || 'master' }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
+          MATCH_BOOTSTRAP_AUTHORIZATION: ${{ secrets.MATCH_BOOTSTRAP_AUTHORIZATION }}
+          PRODUCE_USERNAME: ${{ secrets.PRODUCE_USERNAME }}
+          FASTLANE_PASSWORD: ${{ secrets.FASTLANE_PASSWORD }}
+          FASTLANE_SESSION: ${{ secrets.FASTLANE_SESSION }}
+          FASTLANE_ITC_TEAM_ID: ${{ secrets.FASTLANE_ITC_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID || (github.event.repository.private && vars.ASC_KEY_ID || '') }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID || (github.event.repository.private && vars.ASC_ISSUER_ID || '') }}
+          ASC_KEY_BASE64: ${{ secrets.ASC_KEY_BASE64 }}
+          APPLE_DEMO_USER: ${{ secrets.APPLE_DEMO_USER }}
+          APPLE_DEMO_PASSWORD: ${{ secrets.APPLE_DEMO_PASSWORD }}
+          APPLE_REVIEW_NOTES: ${{ secrets.APPLE_REVIEW_NOTES }}
+        run: node "$GITHUB_WORKSPACE/automation/mobile-runner/build.mjs"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: github.event.repository.private && steps.build.outputs.archive == 'true'
+        with:
+          name: mobile-${{ inputs.platform }}-${{ inputs.release_id }}
+          path: |
+            ${{ runner.temp }}/output/*.ipa
+            ${{ runner.temp }}/output/*.aab
+          if-no-files-found: error
+          retention-days: 7
+      - name: Record outcome without changing store availability
+        if: always() && steps.claim.outcome == 'success'
+        working-directory: ${{ env.MOBILE_PROJECT_ROOT }}
+        env:
+          MOBILE_CI_TOKEN: ${{ secrets.MOBILE_CI_TOKEN }}
+          MOBILE_API_URL: ${{ secrets.MOBILE_API_URL || (github.event.repository.private && vars.MOBILE_API_URL || '') }}
+          JOB_STATUS: ${{ job.status }}
+        run: node scripts/mobile/release.mjs finish
