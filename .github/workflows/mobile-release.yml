@@ -69,12 +69,12 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - &protected
-        name: Require a protected run without debug tracing
+        name: Verifica che il log di debug sia disattivato
         env:
           TRACE: ${{ runner.debug }}
         run: test "$TRACE" != 1
       - &source
-        name: Fetch the shared release revision from the protected project
+        name: Recupera e verifica la revisione protetta del rilascio
         if: env.MOBILE_PUBLIC_RUNNER == 'true'
         env:
           MOBILE_SOURCE_REPOSITORY: ${{ secrets.MOBILE_SOURCE_REPOSITORY }}
@@ -83,13 +83,56 @@ jobs:
           MOBILE_CI_TOKEN: ${{ secrets.MOBILE_CI_TOKEN }}
           MOBILE_API_URL: ${{ secrets.MOBILE_API_URL }}
         run: node automation/mobile-runner/checkout.mjs
-      - name: Claim release and verify package, platform and HTTPS origin
+      - name: Verifica app, piattaforma e origine HTTPS e prendi in carico il rilascio
         id: claim
         working-directory: ${{ env.MOBILE_PROJECT_ROOT }}
         env:
           MOBILE_CI_TOKEN: ${{ secrets.MOBILE_CI_TOKEN }}
           MOBILE_API_URL: ${{ secrets.MOBILE_API_URL || (github.event.repository.private && vars.MOBILE_API_URL || '') }}
         run: node scripts/mobile/release.mjs claim
+      - name: Identifica la modalità di consegna per Android e Wear OS
+        id: play_delivery
+        if: inputs.platform == 'android'
+        env:
+          PLAY_PACKAGE_PREFIX: ${{ vars.PLAY_PACKAGE_PREFIX }}
+          PLAY_FIRST_DRAFT_ONLY: ${{ vars.PLAY_FIRST_DRAFT_ONLY }}
+          MOBILE_FIRST_PLAY_ENABLED: ${{ secrets.PLAY_FIRST_UPLOAD_URL != '' && secrets.PLAY_FIRST_UPLOAD_TOKEN != '' }}
+          MOBILE_DELIVERY: ${{ vars.MOBILE_DELIVERY || 'artifact' }}
+        run: node automation/mobile-runner/build.mjs play-delivery
+      - name: Verifica l’accesso a Play Console solo per il primo caricamento automatico
+        id: play_preflight
+        if: inputs.platform == 'android' && steps.play_delivery.outputs.session == 'true'
+        working-directory: ${{ env.MOBILE_PROJECT_ROOT }}
+        env:
+          PLAY_FIRST_UPLOAD_URL: ${{ secrets.PLAY_FIRST_UPLOAD_URL }}
+          PLAY_FIRST_SESSION_TOKEN: ${{ secrets.PLAY_FIRST_SESSION_TOKEN }}
+          MOBILE_FIRST_PLAY_ENABLED: ${{ secrets.PLAY_FIRST_UPLOAD_URL != '' && secrets.PLAY_FIRST_UPLOAD_TOKEN != '' }}
+          MOBILE_DELIVERY: ${{ vars.MOBILE_DELIVERY || 'artifact' }}
+          MOBILE_AUTO_PUBLISH: ${{ vars.MOBILE_AUTO_PUBLISH }}
+          PLAY_MANAGED_PUBLISHING: ${{ vars.PLAY_MANAGED_PUBLISHING }}
+          MOBILE_ISOLATE_BUNDLES: ${{ github.event.repository.private && vars.MOBILE_ISOLATE_BUNDLES == 'true' }}
+          MOBILE_SIGNING_BUNDLE: ${{ secrets.MOBILE_SIGNING_BUNDLE || (github.event.repository.private && vars.MOBILE_SIGNING_BUNDLE || '') }}
+        run: |
+          if test -f scripts/mobile/play-preflight.mjs; then
+            node scripts/mobile/play-preflight.mjs
+          else
+            node "$GITHUB_WORKSPACE/automation/mobile-runner/build.mjs" legacy-play
+          fi
+      # Report the reason while the job is still successful. Failing this step
+      # then skips all setup, signing and handoff steps and prevents submission.
+      - name: Segnala al portale la sospensione prima della compilazione
+        id: play_suspended
+        if: steps.play_preflight.outputs.blocked == 'true'
+        working-directory: ${{ env.MOBILE_PROJECT_ROOT }}
+        env:
+          MOBILE_CI_TOKEN: ${{ secrets.MOBILE_CI_TOKEN }}
+          MOBILE_API_URL: ${{ secrets.MOBILE_API_URL || (github.event.repository.private && vars.MOBILE_API_URL || '') }}
+          JOB_STATUS: ${{ job.status }}
+          MOBILE_PLAY_BLOCKED: ${{ steps.play_preflight.outputs.blocked }}
+        run: |
+          node scripts/mobile/release.mjs finish
+          echo '::error::Rilascio sospeso prima della compilazione. Verifica la sessione Google Play nel portale.'
+          exit 1
       - &ruby
         uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
@@ -101,14 +144,14 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - name: Install PNG tools
+      - name: Prepara gli strumenti per le immagini
         run: |
           if ! command -v magick && ! command -v convert; then
             if [ "$PLATFORM" = ios ]; then brew install imagemagick
             else sudo apt-get update && sudo apt-get install -y imagemagick; fi
           fi
       - &bundler
-        name: Install locked Fastlane dependencies
+        name: Installa le dipendenze Fastlane nelle versioni previste
         working-directory: ${{ env.MOBILE_PROJECT_ROOT }}
         run: |
           export BUNDLE_GEMFILE="$PWD/fastlane/Gemfile"
@@ -116,10 +159,13 @@ jobs:
           echo "BUNDLE_GEMFILE=$BUNDLE_GEMFILE" >> "$GITHUB_ENV"
           echo "BUNDLE_PATH=$BUNDLE_PATH" >> "$GITHUB_ENV"
           BUNDLE_FROZEN=true bundle install --retry 2 > /dev/null 2>&1
-      - name: Build, sign and seal phone and watch packages
+      - name: Prepara, compila, firma e cifra le app per telefono e orologio
         id: build
+        if: steps.play_preflight.outputs.blocked != 'true'
         working-directory: ${{ env.MOBILE_PROJECT_ROOT }}
         env:
+          PLAY_PACKAGE_PREFIX: ${{ vars.PLAY_PACKAGE_PREFIX }}
+          PLAY_FIRST_DRAFT_ONLY: ${{ vars.PLAY_FIRST_DRAFT_ONLY }}
           MOBILE_CI_TOKEN: ${{ secrets.MOBILE_CI_TOKEN }}
           MOBILE_API_URL: ${{ secrets.MOBILE_API_URL || (github.event.repository.private && vars.MOBILE_API_URL || '') }}
           MOBILE_DELIVERY: ${{ vars.MOBILE_DELIVERY || 'artifact' }}
@@ -155,8 +201,9 @@ jobs:
           FASTLANE_ITC_TEAM_ID: ${{ secrets.FASTLANE_ITC_TEAM_ID }}
           MOBILE_ARTIFACT_KEY: ${{ secrets.MOBILE_ARTIFACT_KEY }}
           MOBILE_FIRST_PLAY_ENABLED: ${{ secrets.PLAY_FIRST_UPLOAD_URL != '' && secrets.PLAY_FIRST_UPLOAD_TOKEN != '' }}
+          MOBILE_PLAY_CHECKED: ${{ steps.play_preflight.outcome == 'success' && steps.play_preflight.outputs.blocked != 'true' }}
         run: node "$GITHUB_WORKSPACE/automation/mobile-runner/build.mjs" package
-      - name: Save encrypted packages for this run
+      - name: Conserva i pacchetti cifrati per questa esecuzione
         id: handoff
         if: steps.build.outputs.sealed == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -166,8 +213,16 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 7
-      - name: Record build outcome only after successful storage
-        if: always() && steps.claim.outcome == 'success'
+      - name: Verifica il salvataggio dei pacchetti cifrati
+        id: stored
+        if: steps.build.outputs.sealed == 'true'
+        env:
+          SAVED: ${{ steps.handoff.outcome == 'success' && steps.handoff.outputs.artifact-id != '' }}
+        run: |
+          test "$SAVED" = true
+          echo 'Salvataggio completato. I pacchetti cifrati sono conservati in GitHub Actions per sette giorni.'
+      - name: Registra nel portale l’esito della compilazione e del salvataggio
+        if: always() && steps.claim.outcome == 'success' && (steps.play_preflight.outcome != 'success' || steps.play_preflight.outputs.blocked != 'true')
         working-directory: ${{ env.MOBILE_PROJECT_ROOT }}
         env:
           MOBILE_CI_TOKEN: ${{ secrets.MOBILE_CI_TOKEN }}
@@ -194,7 +249,7 @@ jobs:
       - *node
       - *protected
       - *source
-      - name: Download the exact build, including on a later submission attempt
+      - name: Recupera i pacchetti cifrati della compilazione originale
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           github-token: ${{ github.token }}
@@ -202,7 +257,7 @@ jobs:
           artifact-ids: ${{ needs.build.outputs.artifact }}
           merge-multiple: true
           path: ${{ runner.temp }}/sealed
-      - name: Authenticate packages and claim this submission attempt
+      - name: Verifica e decifra i pacchetti e registra il tentativo di invio
         id: resume
         working-directory: ${{ env.MOBILE_PROJECT_ROOT }}
         env:
@@ -212,15 +267,17 @@ jobs:
         run: node scripts/mobile/release.mjs resume
       - *ruby
       - *bundler
-      - name: Install Play icon tools
+      - name: Prepara gli strumenti per l’icona di Google Play
         if: inputs.platform == 'android'
         run: |
           if ! command -v magick && ! command -v convert; then
             sudo apt-get update && sudo apt-get install -y imagemagick
           fi
-      - name: Submit the existing packages to the approved channel
+      - name: Invia i pacchetti già firmati al canale autorizzato
         working-directory: ${{ env.MOBILE_PROJECT_ROOT }}
         env:
+          PLAY_PACKAGE_PREFIX: ${{ vars.PLAY_PACKAGE_PREFIX }}
+          PLAY_FIRST_DRAFT_ONLY: ${{ vars.PLAY_FIRST_DRAFT_ONLY }}
           MOBILE_CI_TOKEN: ${{ secrets.MOBILE_CI_TOKEN }}
           MOBILE_API_URL: ${{ secrets.MOBILE_API_URL || (github.event.repository.private && vars.MOBILE_API_URL || '') }}
           MOBILE_DELIVERY: ${{ vars.MOBILE_DELIVERY || 'artifact' }}
@@ -233,6 +290,7 @@ jobs:
           APPLE_SHARED_METADATA: ${{ vars.APPLE_SHARED_METADATA }}
           PLAY_FIRST_UPLOAD_URL: ${{ secrets.PLAY_FIRST_UPLOAD_URL }}
           PLAY_FIRST_UPLOAD_TOKEN: ${{ secrets.PLAY_FIRST_UPLOAD_TOKEN }}
+          PLAY_UPDATE_TOKEN: ${{ secrets.PLAY_UPDATE_TOKEN }}
           PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID || (github.event.repository.private && vars.ASC_KEY_ID || '') }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID || (github.event.repository.private && vars.ASC_ISSUER_ID || '') }}
@@ -242,7 +300,7 @@ jobs:
           APPLE_DEMO_PASSWORD: ${{ secrets.APPLE_DEMO_PASSWORD }}
           APPLE_REVIEW_NOTES: ${{ secrets.APPLE_REVIEW_NOTES }}
         run: node "$GITHUB_WORKSPACE/automation/mobile-runner/build.mjs" submit
-      - name: Report submission outcome
+      - name: Registra nel portale l’esito dell’invio
         if: always() && steps.resume.outcome == 'success'
         working-directory: ${{ env.MOBILE_PROJECT_ROOT }}
         env:

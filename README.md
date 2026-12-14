@@ -6,6 +6,24 @@ Each run accepts a release UUID, platform and optional opaque signing profile. T
 
 The build job signs once and stores an encrypted Actions artifact for seven days. The submission job retrieves that artifact by ID and verifies it against the original run and source revision. If delivery fails, check the store first, then choose **Re-run failed jobs** on the same run to retry submission without rebuilding. Manual delivery stops after the build job. Test suites run locally, outside release jobs.
 
+After the release claim, the `play_delivery` step reads the Android delivery mode locally. Updates use the Google Play API. Updates, artifact-only builds and manual first uploads skip the Chrome session step entirely. The workflow confirms storage only after Actions returns an artifact ID for the encrypted packages.
+
+Set `PLAY_FIRST_DRAFT_ONLY=true` when the first-upload connector only saves drafts. This rejects automatic publication at that step and keeps the normal Play publishing checks for updates.
+
+For automated first Android uploads, configure `PLAY_FIRST_UPLOAD_URL`, `PLAY_FIRST_SESSION_TOKEN` and `PLAY_FIRST_UPLOAD_TOKEN` in the protected Android environment. Use two different random tokens of at least 48 characters each. Only `play_preflight` receives the session token, before installing build dependencies. Only the submission job receives the upload token. An older pinned revision missing the check cannot perform an automatic first upload.
+
+If sign-in is required, use **Sign in to Google** on the private superadmin dashboard to sign in directly with Google in the service’s dedicated Chrome profile. Close the Chrome window to trigger a fresh check. The runner waits up to five minutes for sign-in. Never enter Google credentials or verification codes in Actions or the dashboard.
+
+If the check fails, the workflow reports `play_session` to the dashboard and stops before building, signing or storing any package. Check the private dashboard and workflow step, restore access or correct the service configuration, then request a new Android build. Verify the new build numbers in the per-app authorization.
+
+If the session expires after signing and the service confirms that neither upload started, renew the session and use **Re-run failed jobs** on the original run. An uncertain receipt still requires checking both uploads in Play Console before proceeding. The first-upload service saves drafts only.
+
+For direct Fastlane updates, set the protected Android secret `PLAY_SERVICE_ACCOUNT_JSON` and leave `PLAY_UPDATE_TOKEN` unset. Set the optional environment variable `PLAY_PACKAGE_PREFIX` to a shared public namespace such as `org.example`, without a trailing dot or wildcard. Only packages under `org.example.` are then accepted. The runner checks the prefix before accessing Chrome, again before signing, and again against the restored package before submission. A prefix cannot replace per-package permissions in Play Console.
+
+If configured instead, `PLAY_UPDATE_TOKEN` selects the private publisher for all updates on the same endpoint. The runner requests a signed, short-lived authorization from the release API before sending the two packages. The publisher runs the shared Fastlane delivery code with its own Google authorization. Keep personal OAuth credentials on the publisher. The runner never falls back to another identity on failure.
+
+The Italian progress messages identify completed steps and outstanding work. Direct Fastlane updates report fixed events over a separate pipe. Raw Fastlane output stays hidden. Encryption, storage, acceptance by the release service and store availability are separate events. Use the private dashboard to investigate a suspension or an uncertain receipt.
+
 ## Operation
 
 Only trusted maintainers should have write access. Protect the release branch, restrict the mobile environments to that branch and keep debug tracing off. Run on ephemeral hosted runners. Never publish source code, credentials, store data or signed packages in plaintext here. Anyone with read access can download workflow artifacts. Never enable pull request execution with production credentials. The public workflow stays inactive until the maintainers enable it and provide the protected environments.

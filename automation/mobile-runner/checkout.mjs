@@ -61,8 +61,11 @@ export async function checkout(env = process.env, git = execFileSync, request = 
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  try { await checkout() } catch {
-    console.error('Unable to fetch protected mobile source.')
+  try {
+    await checkout()
+    console.log('Revisione protetta verificata. I file richiesti per questa fase sono disponibili.')
+  } catch {
+    console.error('::error::Recupero o verifica della revisione protetta non riusciti.')
     process.exitCode = 1
   }
 }
