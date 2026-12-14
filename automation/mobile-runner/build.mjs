@@ -1,7 +1,7 @@
 // Shared release driver. A public run may expose step names but never receives
 // build output, package names, source paths, metadata or signing files as logs.
 import { execFileSync } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync, appendFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -20,12 +20,12 @@ export function scoped(env, names = []) {
   return Object.fromEntries([...system, ...names].filter(key => env[key]).map(key => [key, env[key]]))
 }
 
-export async function build(env, tools) {
-  const { release, plan, firstPlay, privateArchive, exec = execFileSync } = tools
+function driver(env, tools, frozen) {
+  const { plan, exec = execFileSync } = tools
   const dir = env.RUNNER_TEMP
   const cfg = JSON.parse(readFileSync(join(dir, 'studio-release.json')))
-  const mode = plan(cfg, env)
-  if (mode.issue) return mode
+  const mode = plan(frozen ? { ...cfg, delivery: frozen.delivery } : cfg, env)
+  if (mode.issue) return { error: mode }
   const { delivery, autoPublish, initial } = mode
   const { bundle, platform } = cfg
   const result = { delivery }
@@ -33,7 +33,7 @@ export async function build(env, tools) {
   const need = (...keys) => keys.some(k => !env[k])
   const action = issue => ({ ...result, issue })
   if (autoPublish && (delivery !== 'review' || env.MOBILE_AUTO_PUBLISH !== 'true'))
-    return action('configure_delivery')
+    return { error: action('configure_delivery') }
   function run(args, extra = {}) {
     // All untrusted content travels as data, never in the shell or a command name.
     exec('bundle', ['exec', ...args], { stdio: 'ignore', env: { ...scoped(env), ...extra } })
@@ -43,17 +43,32 @@ export async function build(env, tools) {
       ...scoped(env, allow), BUNDLE: bundle, MOBILE_DELIVERY: delivery, MOBILE_AUTO_PUBLISH: String(autoPublish),
     })
   }
+  return { dir, cfg, mode, result, android, need, action, run, lane }
+}
+
+async function archive(cfg, env, tools, outcome) {
+  // A separate private draft is an optional convenience for operators. The
+  // encrypted, short-lived Actions handoff remains available independently.
+  if (env.MOBILE_ARCHIVE_REPOSITORY || env.MOBILE_ARCHIVE_TOKEN) {
+    try {
+      if (!env.MOBILE_ARCHIVE_REPOSITORY || !env.MOBILE_ARCHIVE_TOKEN) throw Error()
+      await tools.privateArchive(cfg, env)
+    } catch { return { ...outcome, status: undefined, issue: 'private_archive' } }
+  }
+  return outcome
+}
+
+export async function build(env, tools) {
+  const { release } = tools
+  const { error, dir, cfg, mode, result, android, need, action, run, lane } = driver(env, tools)
+  if (error) return error
+  const { delivery, autoPublish, initial } = mode
+  const { platform } = cfg
   if (need(...signing[platform].filter(k => k !== 'MATCH_GIT_BRANCH'))) return action('configure_signing')
-  if (delivery !== 'artifact' && !android && need(...apiKey)) return action('configure_delivery')
-  if (delivery !== 'artifact' && android && !initial && need('PLAY_SERVICE_ACCOUNT_JSON')) return action('configure_delivery')
-  const firstPlayPending = android && initial && need('PLAY_FIRST_UPLOAD_URL', 'PLAY_FIRST_UPLOAD_TOKEN')
+  const firstPlayPending = android && initial && env.MOBILE_FIRST_PLAY_ENABLED !== 'true'
   if (android && delivery === 'review' && !firstPlayPending &&
       env.PLAY_MANAGED_PUBLISHING !== (autoPublish ? 'false' : 'true'))
     return action('configure_delivery')
-  const requiresArchive = delivery === 'artifact'
-  const publicRunner = env.MOBILE_PUBLIC_RUNNER === 'true'
-  if (publicRunner && (requiresArchive || firstPlayPending) && need('MOBILE_ARCHIVE_REPOSITORY', 'MOBILE_ARCHIVE_TOKEN'))
-    return action('private_archive')
 
   const client = {}
   if (android) {
@@ -79,19 +94,34 @@ export async function build(env, tools) {
   lane('package_app', signing[platform])
   await release('verify', env)
 
-  async function archive() {
-    if (publicRunner) {
-      if (need('MOBILE_ARCHIVE_REPOSITORY', 'MOBILE_ARCHIVE_TOKEN')) return action('private_archive')
-      try { await privateArchive(cfg, env) } catch { return action('private_archive') }
-    } else writeFileSync(env.GITHUB_OUTPUT, 'archive=true\n', { flag: 'a' })
-    return requiresArchive ? { ...result, status: 'built' } : action('first_upload')
-  }
-  if (requiresArchive || firstPlayPending) return archive()
+  const submit = delivery !== 'artifact' && !firstPlayPending
+  const outcome = submit ? { ...result, status: 'packaged', autoPublish } :
+    delivery === 'artifact' ? { ...result, status: 'built' } : action('first_upload')
+  await tools.seal(env, outcome)
+  appendFileSync(env.GITHUB_OUTPUT, 'sealed=true\n')
+  return submit ? outcome : archive(cfg, env, tools, outcome)
+}
+
+export async function submit(env, tools) {
+  const frozen = JSON.parse(readFileSync(join(env.RUNNER_TEMP, 'studio-package.json')))
+  const { error, dir, cfg, mode, result, android, need, action, lane } = driver(env, tools, frozen)
+  // Recheck the environment's current permission ceiling. Never promote a
+  // restored artifact when someone changes the default channel between jobs.
+  if (error || frozen.status !== 'packaged' || !['review', 'internal'].includes(mode.delivery)
+      || mode.autoPublish !== frozen.autoPublish || cfg.delivery && cfg.delivery !== mode.delivery)
+    throw Error('Delivery authorization changed.')
+  const { delivery, autoPublish, initial } = mode
+  if (!android && need(...apiKey) || android && (initial ? need('PLAY_FIRST_UPLOAD_URL', 'PLAY_FIRST_UPLOAD_TOKEN') :
+      need('PLAY_SERVICE_ACCOUNT_JSON'))) throw Error('Missing store credentials.')
+  if (android && delivery === 'review' && env.PLAY_MANAGED_PUBLISHING !== (autoPublish ? 'false' : 'true'))
+    throw Error('Check Play publishing settings.')
+  if (frozen.appleId) result.appleId = frozen.appleId
+  await tools.release('verify', env)
   console.log('Delivering to the approved channel.')
   if (android && initial) {
     let response
-    try { response = await firstPlay(cfg, mode, env) } catch { return archive() }
-    if (response.issue === 'first_upload') return archive()
+    try { response = await tools.firstPlay(cfg, mode, env) } catch { return archive(cfg, env, tools, action('first_upload')) }
+    if (response.issue === 'first_upload') return archive(cfg, env, tools, action('first_upload'))
     return { ...result, ...response }
   }
   lane('submit_app', android ? ['PLAY_SERVICE_ACCOUNT_JSON', 'PLAY_MANAGED_PUBLISHING'] :
@@ -111,8 +141,12 @@ export async function build(env, tools) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const load = name => import(pathToFileURL(resolve('scripts/mobile', name + '.mjs')))
-    const result = await build(process.env, { ...await load('release'), ...await load('delivery') })
+    const phase = process.argv[2]
+    if (phase !== 'package' && phase !== 'submit') throw Error('Missing phase.')
+    const execute = phase === 'package' ? build : submit
+    const result = await execute(process.env, { ...await load('release'), ...await load('delivery'), ...await load('transfer') })
     writeFileSync(join(process.env.RUNNER_TEMP, 'studio-result.json'), JSON.stringify(result), { mode: 0o600, flag: 'wx' })
+    if (result.status === 'packaged') appendFileSync(process.env.GITHUB_OUTPUT, 'submit=true\n')
     if (result.issue) console.log('Pending configuration. See the superadmin dashboard.')
   } catch {
     console.error('Release failed. Inspect the private configuration and store before retrying.')

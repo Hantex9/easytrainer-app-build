@@ -46,12 +46,15 @@ export async function checkout(env = process.env, git = execFileSync, request = 
     git('git', ['fetch', '--unshallow', '--filter=tree:0', '--no-tags', 'origin', ref.replace('refs/remotes/origin/', 'refs/heads/')], source)
     git('git', ['merge-base', '--is-ancestor', sha, head], source)
   }
-  // No service credentials, client database, server code, dashboard or media catalog are needed.
-  git('git', ['sparse-checkout', 'set', '--no-cone',
-    '/frontend/android/', '/frontend/ios/', '/frontend/public/easytrainer-512.png',
-    '/frontend/package*.json', '/frontend/native-runtime.json', '/frontend/capacitor.config.json',
-    '/scripts/prepare-studio-app.mjs', '/scripts/mobile/', '/fastlane/Fastfile', '/fastlane/Gemfile*',
-    '/fastlane/*.rb', '/fastlane/store/'], source)
+  // A submission retry fetches only the pinned delivery tools and store assets.
+  const native = env.MOBILE_PHASE === 'submit' ? [] : [
+    ...(env.PLATFORM === 'ios' ? ['/frontend/ios/'] : env.PLATFORM === 'android' ? ['/frontend/android/'] :
+      ['/frontend/android/', '/frontend/ios/']),
+    '/frontend/public/easytrainer-512.png', '/frontend/package*.json', '/frontend/capacitor.config.json',
+    '/scripts/prepare-studio-app.mjs',
+  ]
+  git('git', ['sparse-checkout', 'set', '--no-cone', ...native, '/frontend/native-runtime.json',
+    '/scripts/mobile/', '/fastlane/Fastfile', '/fastlane/Gemfile*', '/fastlane/*.rb', '/fastlane/store/'], source)
   git('git', ['checkout', '--detach', sha], source)
   if (rev('HEAD') !== sha) throw Error('Missing source revision.')
   writeFileSync(join(env.RUNNER_TEMP, 'source-commit'), sha, { flag: 'wx', mode: 0o600 })

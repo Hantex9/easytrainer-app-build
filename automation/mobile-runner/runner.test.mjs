@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
-import { build } from './build.mjs'
+import { build, submit } from './build.mjs'
 import { checkout } from './checkout.mjs'
 
 function directory(t) {
@@ -69,8 +69,10 @@ test('source checkout pins one protected revision across a moving branch without
   for (const file of include) assert.ok(existsSync(join(cwd, 'source', file)), file)
   for (const file of exclude) assert.ok(!existsSync(join(cwd, 'source', file)), file)
   const second = directory(t)
-  await checkout({ ...env, RUNNER_TEMP: second, GITHUB_WORKSPACE: second }, run, async () => Response.json({ sha: head }))
+  await checkout({ ...env, MOBILE_PHASE: 'submit', RUNNER_TEMP: second, GITHUB_WORKSPACE: second }, run, async () => Response.json({ sha: head }))
   assert.equal(readFileSync(join(second, 'source-commit'), 'utf8'), head)
+  for (const file of include)
+    assert.equal(existsSync(join(second, 'source', file)), /^(scripts|fastlane)\/|native-runtime/.test(file), file)
   const third = directory(t)
   await assert.rejects(checkout({ ...env, RUNNER_TEMP: third, GITHUB_WORKSPACE: third }, run,
     async () => Response.json({ sha: 'f'.repeat(40) })))
@@ -89,6 +91,10 @@ function fixture(t) {
   const phases = []
   const tools = {
     plan: () => ({ delivery: 'review', autoPublish: false, initial: true }),
+    seal: async (_, outcome) => {
+      phases.push('seal')
+      writeFileSync(join(dir, 'studio-package.json'), JSON.stringify(outcome))
+    },
     privateArchive: async () => { phases.push('archive') },
     release: async name => { phases.push(name); return 'google-services.json' },
     exec: (binary, args, { stdio, env }) => {
@@ -104,22 +110,27 @@ function fixture(t) {
       phases.push(step)
     },
   }
-  function run() {
+  async function run() {
     writeFileSync(join(dir, 'studio-release.json'), JSON.stringify(cfg))
-    return build(env, tools)
+    env.MOBILE_FIRST_PLAY_ENABLED = String(!!(env.PLAY_FIRST_UPLOAD_URL && env.PLAY_FIRST_UPLOAD_TOKEN))
+    const result = await build(env, tools)
+    return result.status === 'packaged' ? submit(env, tools) : result
   }
   return { env, cfg, tools, phases, run }
 }
 
-test('a first manual upload always has a private copy and never publishes to public Actions', async t => {
+test('manual packages are sealed even when no separate archive is configured', async t => {
   const { env, tools, phases, run } = fixture(t)
   delete env.MOBILE_ARCHIVE_TOKEN
-  assert.equal((await run()).issue, 'private_archive')
-  assert.deepEqual(phases, [])
-  env.MOBILE_ARCHIVE_TOKEN = 'hidden'
+  delete env.MOBILE_ARCHIVE_REPOSITORY
   assert.equal((await run()).issue, 'first_upload')
-  assert.deepEqual(phases, ['firebase', 'stage', 'package_app', 'verify', 'archive'])
-  assert.ok(!existsSync(env.GITHUB_OUTPUT))
+  assert.deepEqual(phases, ['firebase', 'stage', 'package_app', 'verify', 'seal'])
+  assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), 'sealed=true\n')
+  tools.plan = () => ({ delivery: 'artifact', autoPublish: false, initial: true })
+  assert.equal((await run()).status, 'built')
+  assert.ok(!phases.includes('submit_app'))
+  env.MOBILE_ARCHIVE_REPOSITORY = 'owner/archive'
+  env.MOBILE_ARCHIVE_TOKEN = 'hidden'
   tools.privateArchive = async () => { throw Error('archive unavailable') }
   assert.equal((await run()).issue, 'private_archive')
 })
@@ -133,7 +144,7 @@ test('inconclusive first upload retains both binaries and does not retry', async
   env.MOBILE_PUBLIC_RUNNER = 'false'
   tools.firstPlay = async () => ({ issue: 'first_upload' })
   assert.equal((await run()).issue, 'first_upload')
-  assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), 'archive=true\n')
+  assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), 'sealed=true\nsealed=true\n')
   tools.firstPlay = async () => ({ issue: 'prepare_listing', firstUploaded: true })
   assert.deepEqual(await run(), { delivery: 'review', issue: 'prepare_listing', firstUploaded: true })
   assert.ok(!phases.includes('submit_app'))
@@ -153,7 +164,7 @@ test('updates require managed publishing and a valid snapshot immediately before
   writeFileSync(receipt, JSON.stringify({ status: 'submitted' }))
   phases.length = 0
   assert.deepEqual(await run(), { delivery: 'review', status: 'submitted', firstUploaded: true })
-  assert.deepEqual(phases, ['firebase', 'stage', 'package_app', 'verify', 'submit_app'])
+  assert.deepEqual(phases, ['firebase', 'stage', 'package_app', 'verify', 'seal', 'verify', 'submit_app'])
   tools.release = async stage => { if (stage === 'verify') throw Error('cancelled') }
   await assert.rejects(run(), /cancelled/)
   assert.equal(phases.at(-1), 'package_app')
@@ -171,7 +182,7 @@ test('iOS provisioning is explicit and credentials are limited to individual lan
   writeFileSync(join(env.RUNNER_TEMP, 'studio-provision.json'), JSON.stringify({ appleId: '12345' }))
   writeFileSync(join(env.RUNNER_TEMP, 'studio-apple.json'), JSON.stringify({ appleId: '12345', firstUploaded: true, issue: 'prepare_listing' }))
   assert.deepEqual(await run(), { delivery: 'review', firstUploaded: true, appleId: '12345', issue: 'prepare_listing' })
-  assert.deepEqual(phases, ['stage', 'verify', 'provision', 'package_app', 'verify', 'submit_app'])
+  assert.deepEqual(phases, ['stage', 'verify', 'provision', 'package_app', 'verify', 'seal', 'verify', 'submit_app'])
 })
 
 test('automatic Play publishing requires independent permissions and a matching Play setting', async t => {
@@ -191,4 +202,35 @@ test('automatic Play publishing requires independent permissions and a matching 
   assert.deepEqual(phases, [])
   delivery = 'review'
   assert.equal((await run()).status, 'submitted')
+})
+
+test('only the submission is repeated, without staging, provisioning or signing secrets', async t => {
+  const { env, cfg, phases, tools } = fixture(t)
+  tools.plan = () => ({ delivery: 'internal', autoPublish: false, initial: false })
+  writeFileSync(join(env.RUNNER_TEMP, 'studio-release.json'), JSON.stringify(cfg))
+  const result = await build(env, tools)
+  assert.equal(result.status, 'packaged')
+  assert.equal(phases.includes('submit_app'), false)
+  const clean = { RUNNER_TEMP: env.RUNNER_TEMP, PLAY_SERVICE_ACCOUNT_JSON: 'private' }
+  await assert.rejects(submit(clean, tools), /studio-play.json/)
+  writeFileSync(join(env.RUNNER_TEMP, 'studio-play.json'), JSON.stringify({ status: 'testing' }))
+  assert.equal((await submit(clean, tools)).status, 'testing')
+  assert.deepEqual(phases, ['firebase', 'stage', 'package_app', 'verify', 'seal', 'verify', 'submit_app', 'verify', 'submit_app'])
+  tools.plan = () => ({ issue: 'configure_delivery' })
+  await assert.rejects(submit(clean, tools), /authorization/)
+  assert.equal(phases.length, 9)
+})
+
+test('the Actions workflow uploads only sealed ciphertext and never invokes the test suites', () => {
+  const text = readFileSync(new URL('../../.github/workflows/mobile-release.yml', import.meta.url), 'utf8')
+  const [pack, send] = text.split('\n  submit:\n')
+  assert.ok(send)
+  assert.match(pack, /actions\/upload-artifact@\w+/)
+  assert.match(pack, /sealed\/\*\.bin/)
+  assert.doesNotMatch(pack, /PLAY_SERVICE_ACCOUNT_JSON|ASC_KEY_BASE64|output\/\*\.(ipa|aab)/)
+  assert.match(send, /needs: build/)
+  assert.match(send, /actions\/download-artifact@\w+/)
+  assert.match(send, /artifact-ids: .*needs.build.outputs.artifact/)
+  assert.doesNotMatch(send, /ANDROID_KEYSTORE|MATCH_PASSWORD|setup-java|build.mjs" package/)
+  assert.doesNotMatch(text, /node --test|_test\.rb|npm (test|run test)|vitest/)
 })
