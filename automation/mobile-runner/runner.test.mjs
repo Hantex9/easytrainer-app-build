@@ -173,3 +173,22 @@ test('iOS provisioning is explicit and credentials are limited to individual lan
   assert.deepEqual(await run(), { delivery: 'review', firstUploaded: true, appleId: '12345', issue: 'prepare_listing' })
   assert.deepEqual(phases, ['stage', 'verify', 'provision', 'package_app', 'verify', 'submit_app'])
 })
+
+test('automatic Play publishing requires independent permissions and a matching Play setting', async t => {
+  const { env, tools, run, phases } = fixture(t)
+  let delivery = 'review'
+  tools.plan = () => ({ delivery, autoPublish: true, initial: true })
+  Object.assign(env, { PLAY_FIRST_UPLOAD_URL: 'https://example.org/', PLAY_FIRST_UPLOAD_TOKEN: 'test' })
+  tools.firstPlay = async (_, mode) => ({ status: mode.autoPublish ? 'submitted' : 'testing', firstUploaded: true })
+  assert.equal((await run()).issue, 'configure_delivery')
+  env.MOBILE_AUTO_PUBLISH = 'true'
+  assert.equal((await run()).issue, 'configure_delivery')
+  env.PLAY_MANAGED_PUBLISHING = 'true'
+  assert.equal((await run()).issue, 'configure_delivery')
+  env.PLAY_MANAGED_PUBLISHING = 'false'
+  delivery = 'internal'
+  assert.equal((await run()).issue, 'configure_delivery')
+  assert.deepEqual(phases, [])
+  delivery = 'review'
+  assert.equal((await run()).status, 'submitted')
+})

@@ -32,6 +32,8 @@ export async function build(env, tools) {
   const android = platform === 'android'
   const need = (...keys) => keys.some(k => !env[k])
   const action = issue => ({ ...result, issue })
+  if (autoPublish && (delivery !== 'review' || env.MOBILE_AUTO_PUBLISH !== 'true'))
+    return action('configure_delivery')
   function run(args, extra = {}) {
     // All untrusted content travels as data, never in the shell or a command name.
     exec('bundle', ['exec', ...args], { stdio: 'ignore', env: { ...scoped(env), ...extra } })
@@ -45,7 +47,8 @@ export async function build(env, tools) {
   if (delivery !== 'artifact' && !android && need(...apiKey)) return action('configure_delivery')
   if (delivery !== 'artifact' && android && !initial && need('PLAY_SERVICE_ACCOUNT_JSON')) return action('configure_delivery')
   const firstPlayPending = android && initial && need('PLAY_FIRST_UPLOAD_URL', 'PLAY_FIRST_UPLOAD_TOKEN')
-  if (android && delivery === 'review' && !firstPlayPending && env.PLAY_MANAGED_PUBLISHING !== 'true')
+  if (android && delivery === 'review' && !firstPlayPending &&
+      env.PLAY_MANAGED_PUBLISHING !== (autoPublish ? 'false' : 'true'))
     return action('configure_delivery')
   const requiresArchive = delivery === 'artifact'
   const publicRunner = env.MOBILE_PUBLIC_RUNNER === 'true'
