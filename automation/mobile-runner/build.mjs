@@ -249,11 +249,15 @@ export async function submit(env, tools) {
     console.log('Primo caricamento Android e Wear OS. Attesa della ricevuta per entrambi i pacchetti.')
     let response
     try { response = await tools.firstPlay(cfg, mode, env) } catch { return archive(cfg, env, tools, action('first_upload')) }
-    // Only the protected connector can confirm a login stop before either
-    // upload. Fail just this job so a retry can reuse both signed packages.
+    // Only the protected connector can confirm a stop before either upload.
+    // Fail just this job so a retry can reuse both signed packages.
     if (response?.retrySession === true) {
       console.log('Sessione Play scaduta. Rinnova l’accesso e riprova l’invio dei pacchetti già firmati.')
       throw Error('Play session expired before upload.')
+    }
+    if (drafts && response?.retryApproval === true && Object.keys(response).length === 1) {
+      console.log('Controlla l’approvazione IARC nel superadmin. Poi riprova l’invio dei pacchetti già firmati senza ricompilare.')
+      throw Error('Missing IARC approval before upload.')
     }
     if (response?.firstUploaded === true && response.issue === 'prepare_listing') {
       console.log('Primo caricamento completato per Android e Wear OS. Verifica le bozze in Play Console prima della revisione.')

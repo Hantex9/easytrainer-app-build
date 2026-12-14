@@ -325,6 +325,40 @@ test('a confirmed pre-upload session failure allows retrying just the submission
   assert.deepEqual(phases, ['verify', 'first'])
 })
 
+test('only an explicit IARC stop on a first Play draft allows retrying submission without rebuilding', async t => {
+  const { cfg, env, tools, run, phases } = fixture(t)
+  const logs = []
+  t.mock.method(console, 'log', line => logs.push(line))
+  Object.assign(env, { PLAY_FIRST_UPLOAD_URL:'https://example.org/', PLAY_FIRST_UPLOAD_TOKEN:'private-token',
+    PLAY_FIRST_DRAFT_ONLY:'true', MOBILE_PHASE:'package', MOBILE_PLAY_CHECKED:'true' })
+  let receipt = { retryApproval:true }
+  tools.firstPlay = async () => { phases.push('first'); return receipt }
+  await assert.rejects(run(), /Missing IARC approval before upload/)
+  assert.deepEqual(phases, ['firebase','stage','package_app','verify','seal','verify','first'])
+  assert.equal(logs.at(-1), 'Controlla l’approvazione IARC nel superadmin. Poi riprova l’invio dei pacchetti già firmati senza ricompilare.')
+  assert.ok(!existsSync(join(env.RUNNER_TEMP, 'studio-result.json')))
+  assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), 'sealed=true\n')
+  phases.length = 0
+  for (const key of Object.keys(env)) if (key.startsWith('ANDROID_')) delete env[key]
+  env.MOBILE_PHASE = 'submit'
+  receipt = { issue:'prepare_listing', firstUploaded:true }
+  assert.deepEqual(await submit(env, tools), { delivery:'review', issue:'prepare_listing', firstUploaded:true })
+  assert.deepEqual(phases, ['verify','first'])
+  for (const [drafts, response] of [
+    ['false', { retryApproval:true }],
+    ['true', { retryApproval:'true' }],
+    ['true', { retryApproval:true, issue:'private-error' }],
+  ]) {
+    env.PLAY_FIRST_DRAFT_ONLY = drafts
+    env.PLAY_MANAGED_PUBLISHING = 'true'
+    receipt = response
+    assert.equal((await submit(env, tools)).issue, 'first_upload')
+  }
+  assert.equal(logs.filter(line => line.includes('IARC')).length, 1)
+  for (const value of [cfg.bundle, env.RUNNER_TEMP, env.PLAY_FIRST_UPLOAD_TOKEN, 'private-error'])
+    assert.ok(!logs.join(' ').includes(value))
+})
+
 test('updates require managed publishing and a valid snapshot immediately before upload', async t => {
   const { env, tools, phases, run } = fixture(t)
   tools.plan = () => ({ delivery: 'review', autoPublish: false, initial: false })
