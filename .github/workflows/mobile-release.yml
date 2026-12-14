@@ -137,6 +137,13 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           MOBILE_APPLE_BOOTSTRAP: ${{ vars.MOBILE_APPLE_BOOTSTRAP }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || (github.event.repository.private && vars.APPLE_TEAM_ID || '') }}
+          MOBILE_IOS_SIGNING: ${{ vars.MOBILE_IOS_SIGNING }}
+          IOS_DISTRIBUTION_P12_BASE64: ${{ secrets.IOS_DISTRIBUTION_P12_BASE64 }}
+          IOS_DISTRIBUTION_ID: ${{ secrets.IOS_DISTRIBUTION_ID }}
+          IOS_DISTRIBUTION_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_PASSWORD }}
+          IOS_PROFILE_KEY_ID: ${{ vars.MOBILE_IOS_SIGNING == 'p12' && secrets.IOS_PROFILE_KEY_ID || '' }}
+          IOS_PROFILE_ISSUER_ID: ${{ vars.MOBILE_IOS_SIGNING == 'p12' && secrets.IOS_PROFILE_ISSUER_ID || '' }}
+          IOS_PROFILE_KEY_BASE64: ${{ vars.MOBILE_IOS_SIGNING == 'p12' && secrets.IOS_PROFILE_KEY_BASE64 || '' }}
           MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL || (github.event.repository.private && vars.MATCH_GIT_URL || '') }}
           MATCH_GIT_BRANCH: ${{ secrets.MATCH_GIT_BRANCH || vars.MATCH_GIT_BRANCH || 'master' }}
           MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}

@@ -15,6 +15,9 @@ const signing = {
   android: ['ANDROID_KEYSTORE_BASE64', 'ANDROID_KEY_ALIAS', 'ANDROID_STORE_PASSWORD', 'ANDROID_KEY_PASSWORD'],
 }
 const apiKey = ['ASC_KEY_ID', 'ASC_ISSUER_ID', 'ASC_KEY_BASE64']
+const profileKey = ['IOS_PROFILE_KEY_ID', 'IOS_PROFILE_ISSUER_ID', 'IOS_PROFILE_KEY_BASE64']
+const distribution = ['APPLE_TEAM_ID', 'MOBILE_IOS_SIGNING', 'IOS_DISTRIBUTION_P12_BASE64',
+  'IOS_DISTRIBUTION_ID', 'IOS_DISTRIBUTION_PASSWORD', ...profileKey]
 
 export function scoped(env, names = []) {
   return Object.fromEntries([...system, ...names].filter(key => env[key]).map(key => [key, env[key]]))
@@ -39,8 +42,17 @@ function driver(env, tools, frozen) {
     exec('bundle', ['exec', ...args], { stdio: 'ignore', env: { ...scoped(env), ...extra } })
   }
   function lane(name, allow) {
+    const secrets = scoped(env, allow)
+    // The signing lane uses its own profile key. Never forward the submission
+    // credentials to the build job or the distribution P12 to the submitter.
+    if (allow === distribution) {
+      for (const [i, key] of profileKey.entries()) {
+        secrets[apiKey[i]] = secrets[key]
+        delete secrets[key]
+      }
+    }
     run(['fastlane', platform, name], {
-      ...scoped(env, allow), BUNDLE: bundle, MOBILE_DELIVERY: delivery, MOBILE_AUTO_PUBLISH: String(autoPublish),
+      ...secrets, BUNDLE: bundle, MOBILE_DELIVERY: delivery, MOBILE_AUTO_PUBLISH: String(autoPublish),
     })
   }
   return { dir, cfg, mode, result, android, need, action, run, lane }
@@ -64,7 +76,17 @@ export async function build(env, tools) {
   if (error) return error
   const { delivery, autoPublish, initial } = mode
   const { platform } = cfg
-  if (need(...signing[platform].filter(k => k !== 'MATCH_GIT_BRANCH'))) return action('configure_signing')
+  const p12 = !android && env.MOBILE_IOS_SIGNING === 'p12'
+  const credentials = p12 ? distribution : signing[platform]
+  if ((!android && env.MOBILE_IOS_SIGNING && !['match', 'p12'].includes(env.MOBILE_IOS_SIGNING)) ||
+      need(...credentials.filter(k => k !== 'MATCH_GIT_BRANCH'))) return action('configure_signing')
+  if (!android && initial && cfg.applePrepared) {
+    if (cfg.appleId) result.appleId = cfg.appleId
+    if (delivery !== 'artifact' && !cfg.appleId) return action('prepare_listing')
+  } else if (p12 && initial) {
+    // A P12 environment must never fall back to an Apple ID login on CI.
+    return action('configure_signing')
+  }
   const firstPlayPending = android && initial && env.MOBILE_FIRST_PLAY_ENABLED !== 'true'
   if (android && delivery === 'review' && !firstPlayPending &&
       env.PLAY_MANAGED_PUBLISHING !== (autoPublish ? 'false' : 'true'))
@@ -77,7 +99,7 @@ export async function build(env, tools) {
   }
   console.log('Preparing isolated phone and watch targets.')
   run(['node', 'scripts/prepare-studio-app.mjs', join(dir, 'studio-release.json'), join(dir, 'studio')], client)
-  if (!android && initial && delivery !== 'artifact' && env.MOBILE_APPLE_BOOTSTRAP === 'true') {
+  if (!android && initial && !cfg.applePrepared && delivery !== 'artifact' && env.MOBILE_APPLE_BOOTSTRAP === 'true') {
     await release('verify', env)
     const session = ['PRODUCE_USERNAME', 'FASTLANE_SESSION', 'FASTLANE_PASSWORD', 'FASTLANE_ITC_TEAM_ID']
     if (need(...session)) return action('apple_session')
@@ -91,7 +113,7 @@ export async function build(env, tools) {
     } catch { return action('apple_session') }
   }
   console.log('Building and signing native packages.')
-  lane('package_app', signing[platform])
+  lane('package_app', credentials)
   await release('verify', env)
 
   const submit = delivery !== 'artifact' && !firstPlayPending

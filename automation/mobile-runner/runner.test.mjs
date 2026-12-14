@@ -106,7 +106,15 @@ function fixture(t) {
       assert.equal(!!env.ANDROID_STORE_PASSWORD, cfg.platform === 'android' && step === 'package_app')
       assert.equal(!!env.PLAY_SERVICE_ACCOUNT_JSON, cfg.platform === 'android' && step === 'submit_app')
       assert.equal(!!env.FASTLANE_SESSION, step === 'provision')
-      assert.equal(!!env.ASC_KEY_BASE64, cfg.platform === 'ios' && step === 'submit_app')
+      assert.equal(!!env.ASC_KEY_BASE64, cfg.platform === 'ios' &&
+        (step === 'submit_app' || step === 'package_app' && env.MOBILE_IOS_SIGNING === 'p12'))
+      if (step !== 'package_app' || !env.MOBILE_IOS_SIGNING) {
+        assert.ok(!env.IOS_DISTRIBUTION_PASSWORD && !env.IOS_DISTRIBUTION_ID && !env.IOS_DISTRIBUTION_P12_BASE64)
+      } else {
+        assert.ok(env.IOS_DISTRIBUTION_PASSWORD && env.IOS_DISTRIBUTION_ID && env.IOS_DISTRIBUTION_P12_BASE64)
+        assert.equal(env.ASC_KEY_BASE64, 'profile-only')
+        assert.ok(!env.FASTLANE_PASSWORD && !env.MATCH_PASSWORD && !env.PRODUCE_USERNAME)
+      }
       phases.push(step)
     },
   }
@@ -170,6 +178,35 @@ test('updates require managed publishing and a valid snapshot immediately before
   assert.equal(phases.at(-1), 'package_app')
 })
 
+test('server-prepared iOS targets use only the signing identity and team API key on macOS', async t => {
+  const { env, cfg, tools, phases, run } = fixture(t)
+  cfg.platform = 'ios'
+  env.MOBILE_IOS_SIGNING = 'p12'
+  for (const key of ['IOS_PROFILE_KEY_ID', 'IOS_PROFILE_ISSUER_ID', 'IOS_PROFILE_KEY_BASE64']) env[key] = 'profile-only'
+  env.MOBILE_APPLE_BOOTSTRAP = 'true'
+  for (const key of ['APPLE_TEAM_ID', 'IOS_DISTRIBUTION_PASSWORD', 'IOS_DISTRIBUTION_ID',
+    'IOS_DISTRIBUTION_P12_BASE64', 'ASC_KEY_ID', 'ASC_ISSUER_ID', 'ASC_KEY_BASE64',
+    'FASTLANE_SESSION', 'FASTLANE_PASSWORD', 'MATCH_PASSWORD', 'PRODUCE_USERNAME']) env[key] = 'test'
+  assert.equal((await run()).issue, 'configure_signing')
+  cfg.applePrepared = true
+  assert.equal((await run()).issue, 'prepare_listing')
+  assert.deepEqual(phases, [])
+  tools.plan = () => ({ delivery: 'artifact', initial: true })
+  assert.equal((await run()).status, 'built')
+  assert.deepEqual(phases, ['stage', 'package_app', 'verify', 'seal', 'archive'])
+  phases.length = 0
+  cfg.appleId = '12345'
+  tools.plan = () => ({ delivery: 'internal', initial: true, autoPublish: false })
+  writeFileSync(join(env.RUNNER_TEMP, 'studio-apple.json'), JSON.stringify({ appleId: '12345', firstUploaded: true }))
+  assert.equal((await run()).status, 'testing')
+  assert.deepEqual(phases, ['stage', 'package_app', 'verify', 'seal', 'verify', 'submit_app'])
+  delete cfg.applePrepared
+  tools.plan = () => ({ delivery: 'artifact', initial: false })
+  assert.equal((await run()).status, 'built')
+  delete env.IOS_DISTRIBUTION_ID
+  assert.equal((await run()).issue, 'configure_signing')
+})
+
 test('iOS provisioning is explicit and credentials are limited to individual lanes', async t => {
   const { env, cfg, phases, run } = fixture(t)
   cfg.platform = 'ios'
@@ -231,6 +268,6 @@ test('the Actions workflow uploads only sealed ciphertext and never invokes the 
   assert.match(send, /needs: build/)
   assert.match(send, /actions\/download-artifact@\w+/)
   assert.match(send, /artifact-ids: .*needs.build.outputs.artifact/)
-  assert.doesNotMatch(send, /ANDROID_KEYSTORE|MATCH_PASSWORD|setup-java|build.mjs" package/)
+  assert.doesNotMatch(send, /IOS_DISTRIBUTION|IOS_PROFILE_KEY|ANDROID_KEYSTORE|MATCH_PASSWORD|setup-java|build.mjs" package/)
   assert.doesNotMatch(text, /node --test|_test\.rb|npm (test|run test)|vitest/)
 })
