@@ -604,7 +604,7 @@ test('only the matching iOS review receives demo credentials and notes, includin
       reviews++
       assert.equal(options.env.APPLE_SHARED_METADATA, 'true')
     }
-    const allowed = send && delivery === 'review' && env.APPLE_DEMO_BUNDLE === cfg.bundle
+    const allowed = send && delivery === 'review' && (env.APPLE_DEMO_BUNDLE === cfg.bundle || cfg.bundle === 'it.easytrainer.brand')
     for (const name of ['APPLE_DEMO_BUNDLE', 'APPLE_DEMO_USER', 'APPLE_DEMO_PASSWORD', 'APPLE_REVIEW_NOTES'])
       assert.equal(options.env[name], allowed ? env[name] : undefined)
   }
@@ -613,9 +613,15 @@ test('only the matching iOS review receives demo credentials and notes, includin
     env.APPLE_DEMO_BUNDLE = target
     assert.equal((await run()).status, 'submitted')
   }
+  cfg.bundle = 'it.easytrainer.brand'
+  await assert.rejects(run(), /Missing shared/)
+  env.APPLE_DEMO_BUNDLE = 'it.easytrainer.mobile'
+  assert.equal((await run()).status, 'submitted')
+  cfg.bundle = 'it.easytrainer.brand.widgets'
+  assert.equal((await run()).status, 'submitted')
   delivery = 'internal'
   assert.equal((await run()).status, 'testing')
-  assert.equal(reviews, 4)
+  assert.equal(reviews, 6)
 })
 
 // The exported runner has only five public files. Exercise the private

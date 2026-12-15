@@ -298,9 +298,15 @@ export async function submit(env, tools) {
     console.log('Ricevuta Google Play verificata per entrambi i pacchetti.')
     return { ...result, status: expected, firstUploaded: true }
   }
-  // Credentials for one product must not follow another app sharing its team.
-  const demo = !android && delivery === 'review' && env.APPLE_DEMO_BUNDLE === cfg.bundle
+  // The protected iOS environment owns one isolated reviewer studio.
+  const shared = /^it\.easytrainer(?:\.[a-z][a-z0-9]*)+$/.test(cfg.bundle) && !/\.(widgets|watchkitapp)$/.test(cfg.bundle)
+  if (shared && android && delivery === 'review' &&
+      !await tools.playReviewReady(cfg, scoped(env, ['PLAY_FIRST_UPLOAD_URL', 'PLAY_FIRST_UPLOAD_TOKEN'])))
+    return action('prepare_listing')
+  const demo = !android && delivery === 'review' && (shared || env.APPLE_DEMO_BUNDLE === cfg.bundle)
     ? ['APPLE_DEMO_BUNDLE', 'APPLE_DEMO_USER', 'APPLE_DEMO_PASSWORD', 'APPLE_REVIEW_NOTES'] : []
+  if (shared && demo.length && (env.APPLE_DEMO_BUNDLE !== 'it.easytrainer.mobile' || demo.some(key => !env[key]?.trim())))
+    throw Error('Missing shared App Review information.')
   console.log(android ? 'Invio dell’aggiornamento Android e Wear OS tramite Fastlane e API Google Play.' :
     delivery === 'internal' ? 'Caricamento della build iOS su TestFlight.' : 'Consegna della build iOS per la revisione Apple.')
   const completed = await lane('submit_app', android ? ['PLAY_SERVICE_ACCOUNT_JSON', 'PLAY_MANAGED_PUBLISHING'] :
