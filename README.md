@@ -8,7 +8,9 @@ The build job signs once and stores an encrypted Actions artifact for seven days
 
 After the release claim, the `play_delivery` step reads the Android delivery mode locally. Updates use the Google Play API. Updates, artifact-only builds and manual first uploads skip the Chrome session step entirely. The workflow confirms storage only after Actions returns an artifact ID for the encrypted packages.
 
-Set `PLAY_FIRST_DRAFT_ONLY=true` when the first-upload connector only saves drafts. This rejects automatic publication at that step and keeps the normal Play publishing checks for updates.
+Set `MOBILE_DELIVERY=play_explicit_review` and `MOBILE_AUTO_PUBLISH=false` to keep artifact-only builds as the default and allow explicit Android production review requests. This policy excludes internal testing. Set `PLAY_FIRST_DRAFT_ONLY=true` for drafts, or `false` for automatic submission of authorized first releases. Signed packages retain their original delivery settings across jobs. A first submission can become public upon Google approval under [standard publishing](https://support.google.com/googleplay/android-developer/answer/9859654). The connector checks Play and requires a receipt for both releases.
+
+Updates use Fastlane after a confirmed public release. With this policy, set `PLAY_MANAGED_PUBLISHING=true` only after enabling managed publishing for updates in Play Console. This setting does not affect first releases.
 
 For automated first Android uploads, configure `PLAY_FIRST_UPLOAD_URL`, `PLAY_FIRST_SESSION_TOKEN` and `PLAY_FIRST_UPLOAD_TOKEN` in the protected Android environment. Use two different random tokens of at least 48 characters each. Only `play_preflight` receives the session token, before installing build dependencies. Only the submission job receives the upload token. An older pinned revision missing the check cannot perform an automatic first upload.
 

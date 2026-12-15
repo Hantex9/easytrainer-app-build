@@ -106,6 +106,7 @@ jobs:
         env:
           PLAY_FIRST_UPLOAD_URL: ${{ secrets.PLAY_FIRST_UPLOAD_URL }}
           PLAY_FIRST_SESSION_TOKEN: ${{ secrets.PLAY_FIRST_SESSION_TOKEN }}
+          PLAY_FIRST_DRAFT_ONLY: ${{ vars.PLAY_FIRST_DRAFT_ONLY }}
           MOBILE_FIRST_PLAY_ENABLED: ${{ secrets.PLAY_FIRST_UPLOAD_URL != '' && secrets.PLAY_FIRST_UPLOAD_TOKEN != '' }}
           MOBILE_DELIVERY: ${{ vars.MOBILE_DELIVERY || 'artifact' }}
           MOBILE_AUTO_PUBLISH: ${{ vars.MOBILE_AUTO_PUBLISH }}

@@ -138,6 +138,9 @@ test('only an automatic first Play delivery selects the session step and no priv
   const script = fileURLToPath(new URL('./build.mjs', import.meta.url))
   const env = { RELEASE_ID: 'private-id', RUNNER_TEMP: dir, GITHUB_OUTPUT: join(dir, 'outputs'),
     MOBILE_FIRST_PLAY_ENABLED: 'true', MOBILE_DELIVERY: 'review' }
+  const explicit = { MOBILE_DELIVERY: 'play_explicit_review', PLAY_FIRST_DRAFT_ONLY: 'true' }
+  const review = { delivery: 'review', autoPublish: false }
+  const published = { firstRelease: false, firstUploaded: true }
   const run = (patch, settings = {}) => {
     writeFileSync(input, JSON.stringify({ platform: 'android', id: env.RELEASE_ID, name: 'private-name',
       bundle: 'org.private.app', firstRelease: true, firstUploaded: false, ...patch }))
@@ -148,6 +151,11 @@ test('only an automatic first Play delivery selects the session step and no priv
   }
   for (const [patch, settings, session, log] of [
     [{}, {}, true, /Primo caricamento automatico/],
+    [{}, explicit, false, /Solo pacchetti firmati/],
+    [published, explicit, false, /Solo pacchetti firmati/],
+    [review, explicit, true, /Primo caricamento automatico/],
+    [review, { ...explicit, PLAY_FIRST_DRAFT_ONLY: 'false' }, true, /Primo caricamento automatico/],
+    [{ ...review, ...published }, explicit, false, /Aggiornamento tramite API Google Play/],
     [{ delivery: 'internal' }, {}, true, /Primo caricamento automatico/],
     [{ firstUploaded: true }, {}, false, /Aggiornamento tramite API Google Play/],
     [{ firstRelease: false }, {}, false, /Aggiornamento tramite API Google Play/],
@@ -163,6 +171,13 @@ test('only an automatic first Play delivery selects the session step and no priv
   }
   for (const patch of [{ platform: 'ios' }, { id: 'foreign' }, { bundle: 'it.other.mobile' }]) {
     const child = run(patch, { PLAY_PACKAGE_PREFIX: 'org.private' })
+    assert.equal(child.status, 1)
+    assert.equal(child.output, '')
+  }
+  for (const [patch, settings] of [[{ firstUploaded: true }], [{ firstRelease: false }],
+    [{ delivery: 'internal' }], [{ autoPublish: true }], [{ autoPublish: undefined }],
+    [{ ...published, autoPublish: true }], [{}, { PLAY_FIRST_DRAFT_ONLY: '' }]]) {
+    const child = run({ ...review, ...patch }, { ...explicit, ...settings })
     assert.equal(child.status, 1)
     assert.equal(child.output, '')
   }
@@ -352,7 +367,8 @@ test('only an explicit IARC stop on a first Play draft allows retrying submissio
     env.PLAY_FIRST_DRAFT_ONLY = drafts
     env.PLAY_MANAGED_PUBLISHING = 'true'
     receipt = response
-    assert.equal((await submit(env, tools)).issue, 'first_upload')
+    if (drafts === 'false') await assert.rejects(submit(env, tools), /Drafts only/)
+    else assert.equal((await submit(env, tools)).issue, 'first_upload')
   }
   assert.equal(logs.filter(line => line.includes('IARC')).length, 1)
   for (const value of [cfg.bundle, env.RUNNER_TEMP, env.PLAY_FIRST_UPLOAD_TOKEN, 'private-error'])
@@ -605,6 +621,133 @@ test('only the matching iOS review receives demo credentials and notes, includin
 // The exported runner has only five public files. Exercise the private
 // preflight-to-portal contract too when both halves are checked out together.
 const preflight = new URL('../../scripts/mobile/play-preflight.mjs', import.meta.url)
+if (existsSync(preflight)) test('explicit Play review binds drafts and rechecks managed updates before Fastlane', async t => {
+  const { plan } = await import('../../scripts/mobile/release.mjs')
+  const { env, cfg, tools, phases } = fixture(t)
+  tools.plan = plan
+  Object.assign(env, { MOBILE_DELIVERY: 'play_explicit_review', MOBILE_AUTO_PUBLISH: 'false',
+    PLAY_FIRST_DRAFT_ONLY: 'true', PLAY_MANAGED_PUBLISHING: 'true', PLAY_FIRST_UPLOAD_URL: 'https://example.org/',
+    PLAY_FIRST_UPLOAD_TOKEN: 'dummy', MOBILE_FIRST_PLAY_ENABLED: 'true', MOBILE_PHASE: 'package' })
+  Object.assign(cfg, { delivery: 'review', autoPublish: false, firstRelease: true, firstUploaded: false })
+  const snapshot = join(env.RUNNER_TEMP, 'studio-release.json')
+  const frozen = join(env.RUNNER_TEMP, 'studio-package.json')
+  const packaged = { delivery: 'review', status: 'packaged', autoPublish: false }
+  writeFileSync(snapshot, JSON.stringify(cfg))
+  await assert.rejects(build(env, tools), /Missing Play preflight/)
+  env.MOBILE_PLAY_CHECKED = 'true'
+  assert.deepEqual(await build(env, tools), packaged)
+  assert.deepEqual(JSON.parse(readFileSync(frozen)), { ...packaged, draftOnly: true })
+  phases.length = 0
+  const send = { ...env, MOBILE_PHASE: 'submit' }
+  tools.firstPlay = async () => { phases.push('first'); return { firstUploaded: true, issue: 'prepare_listing' } }
+  await assert.rejects(submit({ ...send, MOBILE_DELIVERY: 'review', PLAY_FIRST_DRAFT_ONLY: 'false' }, tools), /Drafts only/)
+  await assert.rejects(submit({ ...send, PLAY_MANAGED_PUBLISHING: 'false', PLAY_FIRST_DRAFT_ONLY: 'false' }, tools), /Drafts only/)
+  await assert.rejects(submit({ ...send, PLAY_FIRST_DRAFT_ONLY: 'false' }, tools), /Drafts only/)
+  await assert.rejects(submit({ ...send, PLAY_FIRST_DRAFT_ONLY: undefined }, tools), /authorization/)
+  assert.deepEqual(phases, [])
+  assert.deepEqual(await submit(send, tools), { delivery: 'review', issue: 'prepare_listing', firstUploaded: true })
+  assert.deepEqual(phases, ['verify', 'first'])
+
+  phases.length = 0
+  delete env.MOBILE_PLAY_CHECKED
+  cfg.firstUploaded = true
+  writeFileSync(snapshot, JSON.stringify(cfg))
+  assert.equal((await build(env, tools)).issue, 'configure_delivery')
+  assert.deepEqual(phases, [])
+  cfg.firstRelease = false
+  writeFileSync(snapshot, JSON.stringify(cfg))
+  assert.deepEqual(await build(env, tools), packaged)
+  assert.deepEqual(JSON.parse(readFileSync(frozen)), packaged)
+  assert.deepEqual(phases, ['firebase', 'stage', 'package_app', 'verify', 'seal'])
+  phases.length = 0
+  for (const patch of [{ MOBILE_AUTO_PUBLISH: 'true' }, { PLAY_MANAGED_PUBLISHING: 'false' },
+    { MOBILE_DELIVERY: 'artifact' }])
+    await assert.rejects(submit({ ...send, ...patch }, tools), /authorization/)
+  for (const patch of [{ delivery: undefined }, { firstRelease: true }, { autoPublish: true }]) {
+    writeFileSync(snapshot, JSON.stringify({ ...cfg, ...patch }))
+    await assert.rejects(submit(send, tools), /authorization/)
+  }
+  writeFileSync(snapshot, JSON.stringify(cfg))
+  assert.deepEqual(phases, [])
+  const exec = tools.exec
+  tools.exec = (cmd, args, options) => {
+    exec(cmd, args, options)
+    assert.deepEqual(args, ['exec', 'fastlane', 'android', 'submit_app'])
+    assert.equal(options.env.MOBILE_DELIVERY, 'review')
+    assert.equal(options.env.MOBILE_AUTO_PUBLISH, 'false')
+    assert.equal(options.env.PLAY_MANAGED_PUBLISHING, 'true')
+    writeFileSync(join(env.RUNNER_TEMP, 'studio-play.json'), JSON.stringify({ status: 'submitted' }))
+  }
+  const verify = tools.release
+  tools.release = async () => { throw Error('cancelled') }
+  await assert.rejects(submit(send, tools), /cancelled/)
+  assert.deepEqual(phases, [])
+  tools.release = verify
+  assert.deepEqual(await submit(send, tools), { delivery: 'review', status: 'submitted', firstUploaded: true })
+  assert.deepEqual(phases, ['verify', 'submit_app'])
+})
+
+if (existsSync(preflight)) test('one environment supports sealed first Play reviews and managed updates with isolated credentials', async t => {
+  const { plan } = await import('../../scripts/mobile/release.mjs')
+  const { firstPlay } = await import('../../scripts/mobile/delivery.mjs')
+  const { env, cfg, tools, phases } = fixture(t)
+  const logs = []
+  t.mock.method(console, 'log', line => logs.push(line))
+  tools.plan = plan
+  Object.assign(env, { MOBILE_DELIVERY: 'play_explicit_review', MOBILE_AUTO_PUBLISH: 'false',
+    PLAY_FIRST_DRAFT_ONLY: 'false', PLAY_MANAGED_PUBLISHING: 'true', PLAY_FIRST_UPLOAD_URL: 'https://example.org/',
+    PLAY_FIRST_UPLOAD_TOKEN: 'dummy', MOBILE_FIRST_PLAY_ENABLED: 'true', MOBILE_PHASE: 'package',
+    PLAY_FIRST_SESSION_TOKEN: 'private-session', ASC_KEY_BASE64: 'private-key' })
+  Object.assign(cfg, { id: 'private-id', name: 'Private brand', version: '1.0.0', build: 14,
+    delivery: 'review', autoPublish: false, firstRelease: true, firstUploaded: false })
+  const snapshot = join(env.RUNNER_TEMP, 'studio-release.json')
+  const frozen = join(env.RUNNER_TEMP, 'studio-package.json')
+  const packaged = { delivery: 'review', status: 'packaged', autoPublish: false }
+  writeFileSync(snapshot, JSON.stringify(cfg))
+  await assert.rejects(build(env, tools), /Missing Play preflight/)
+  env.MOBILE_PLAY_CHECKED = 'true'
+  assert.deepEqual(await build(env, tools), packaged)
+  const sealed = JSON.parse(readFileSync(frozen))
+  assert.deepEqual(sealed, { ...packaged, draftOnly: false })
+  const send = { ...env, MOBILE_PHASE: 'submit' }
+  phases.length = 0
+  for (const patch of [{ MOBILE_DELIVERY: 'review', PLAY_MANAGED_PUBLISHING: 'true' },
+    { MOBILE_AUTO_PUBLISH: 'true' }, { PLAY_FIRST_DRAFT_ONLY: 'true' }, { PLAY_FIRST_DRAFT_ONLY: undefined }])
+    await assert.rejects(submit({ ...send, ...patch }, tools), /authorization/)
+  writeFileSync(frozen, JSON.stringify(packaged))
+  await assert.rejects(submit(send, tools), /authorization/)
+  writeFileSync(frozen, JSON.stringify(sealed))
+  assert.deepEqual(phases, [])
+  const received = []
+  tools.firstPlay = (config, mode, settings) => {
+    received.push(settings)
+    return firstPlay(config, mode, settings, async (url, opts) => {
+      phases.push(opts.method, opts.headers['X-Easytrainer-Submit-Review'])
+      return Response.json({ id: cfg.id, bundle: cfg.bundle, build: cfg.build, wearBuild: cfg.build + 1000000000,
+        status: 'submitted', step: 'verify', completed: ['phone', 'wear_bundle', 'phone_overview', 'wear_overview', 'verify'] },
+      { headers: { 'x-easytrainer-play': '1' } })
+    }, env.RUNNER_TEMP)
+  }
+  assert.deepEqual(await submit(send, tools), { delivery: 'review', status: 'submitted', firstUploaded: true })
+  assert.deepEqual(phases, ['verify', 'POST', '1'])
+  assert.deepEqual(received, [{ RUNNER_TEMP: env.RUNNER_TEMP, PLAY_FIRST_UPLOAD_URL: env.PLAY_FIRST_UPLOAD_URL,
+    PLAY_FIRST_UPLOAD_TOKEN: env.PLAY_FIRST_UPLOAD_TOKEN, MOBILE_DELIVERY: env.MOBILE_DELIVERY,
+    MOBILE_AUTO_PUBLISH: 'false', PLAY_FIRST_DRAFT_ONLY: 'false' }])
+  // The same protected settings must route the next published app through
+  // Fastlane, without a Chrome preflight or a second call to the connector.
+  phases.length = 0
+  delete env.MOBILE_PLAY_CHECKED
+  writeFileSync(snapshot, JSON.stringify({ ...cfg, firstRelease: false, firstUploaded: true, build: 15 }))
+  assert.deepEqual(await build(env, tools), packaged)
+  await assert.rejects(submit({ ...send, PLAY_MANAGED_PUBLISHING: 'false' }, tools), /authorization/)
+  writeFileSync(join(env.RUNNER_TEMP, 'studio-play.json'), JSON.stringify({ status: 'submitted' }))
+  assert.deepEqual(await submit(send, tools), { delivery: 'review', status: 'submitted', firstUploaded: true })
+  assert.deepEqual(phases, ['firebase', 'stage', 'package_app', 'verify', 'seal', 'verify', 'submit_app'])
+  assert.equal(received.length, 1)
+  for (const value of [cfg.id, cfg.name, cfg.bundle, env.RUNNER_TEMP, env.PLAY_FIRST_UPLOAD_TOKEN, 'private-'])
+    assert.ok(!logs.join(' ').includes(value))
+})
+
 if (existsSync(preflight)) test('missing session credential reports play_session once without a package or upload', async t => {
   const { playPreflight } = await import(preflight)
   const { release } = await import('../../scripts/mobile/release.mjs')
@@ -673,12 +816,13 @@ test('Actions checks Play after claim, reports a block before failing, and isola
   assert.match(check, /build.mjs" legacy-play/)
   assert.match(check, /PLAY_FIRST_SESSION_TOKEN: .*secrets.PLAY_FIRST_SESSION_TOKEN/)
   assert.match(check, /PLAY_FIRST_UPLOAD_URL: .*secrets.PLAY_FIRST_UPLOAD_URL/)
-  for (const key of ['MOBILE_FIRST_PLAY_ENABLED', 'MOBILE_DELIVERY', 'MOBILE_AUTO_PUBLISH', 'MOBILE_ISOLATE_BUNDLES',
+  for (const key of ['MOBILE_FIRST_PLAY_ENABLED', 'MOBILE_DELIVERY', 'PLAY_FIRST_DRAFT_ONLY', 'MOBILE_AUTO_PUBLISH', 'MOBILE_ISOLATE_BUNDLES',
     'MOBILE_SIGNING_BUNDLE', 'PLAY_MANAGED_PUBLISHING']) {
     const config = step => step.split('\n').find(line => line.trim().startsWith(key + ':'))
     assert.ok(config(check))
     assert.equal(config(check), config(steps[index('build')]))
-    if (['MOBILE_FIRST_PLAY_ENABLED', 'MOBILE_DELIVERY'].includes(key)) assert.equal(config(route), config(check))
+    if (['MOBILE_FIRST_PLAY_ENABLED', 'MOBILE_DELIVERY', 'PLAY_FIRST_DRAFT_ONLY'].includes(key))
+      assert.equal(config(route), config(check))
   }
   assert.doesNotMatch(check, /MOBILE_CI_TOKEN|MOBILE_ARTIFACT_KEY|ANDROID_|APPLE_|MATCH_|IOS_|GOOGLE_SERVICES|PLAY_SERVICE_ACCOUNT/)
   assert.doesNotMatch(pack, /PLAY_FIRST_UPLOAD_TOKEN:|\$\{\{ secrets\.PLAY_FIRST_UPLOAD_TOKEN \}\}/)

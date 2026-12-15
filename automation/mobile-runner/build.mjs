@@ -42,9 +42,16 @@ function playDelivery(env) {
   const cfg = JSON.parse(readFileSync(join(env.RUNNER_TEMP, 'studio-release.json')))
   if (cfg.platform !== 'android' || !env.RELEASE_ID || cfg.id !== env.RELEASE_ID) throw Error('Invalid release.')
   checkPlayPackage(cfg, env)
-  const delivery = cfg.delivery || env.MOBILE_DELIVERY || 'artifact'
+  const explicitPlay = env.MOBILE_DELIVERY === 'play_explicit_review'
+  const delivery = cfg.delivery || (explicitPlay ? 'artifact' : env.MOBILE_DELIVERY || 'artifact')
   if (delivery === 'artifact') return 'artifact'
-  if (cfg.firstRelease === false || cfg.firstUploaded === true) return 'update'
+  if (explicitPlay) {
+    // The protected plan checks the publishing settings again in both jobs.
+    if (cfg.delivery !== 'review' || cfg.autoPublish !== false) throw Error('Invalid Play request.')
+    if (cfg.firstRelease === false && cfg.firstUploaded === true) return 'update'
+    if (cfg.firstRelease !== true || cfg.firstUploaded !== false || !['true', 'false'].includes(env.PLAY_FIRST_DRAFT_ONLY))
+      throw Error('Invalid Play release state.')
+  } else if (cfg.firstRelease === false || cfg.firstUploaded === true) return 'update'
   if (env.PLAY_FIRST_DRAFT_ONLY === 'true' && cfg.autoPublish) throw Error('Drafts only.')
   return env.MOBILE_FIRST_PLAY_ENABLED === 'true' ? 'first' : 'manual'
 }
@@ -101,15 +108,20 @@ function driver(env, tools, frozen) {
   const dir = env.RUNNER_TEMP
   const cfg = JSON.parse(readFileSync(join(dir, 'studio-release.json')))
   checkPlayPackage(cfg, env)
+  if (frozen && env.MOBILE_DELIVERY === 'play_explicit_review' && cfg.delivery !== 'review')
+    return { error: { issue: 'configure_delivery' } }
   const mode = plan(frozen ? { ...cfg, delivery: frozen.delivery } : cfg, env)
   if (mode.issue) return { error: mode }
   const { delivery, autoPublish } = mode
   const { bundle, platform } = cfg
   const result = { delivery }
   const android = platform === 'android'
+  const firstReview = android && mode.initial === true && delivery === 'review' &&
+    env.MOBILE_DELIVERY === 'play_explicit_review' && env.PLAY_FIRST_DRAFT_ONLY === 'false'
   const need = (...keys) => keys.some(k => !env[k])
   const action = issue => ({ ...result, issue })
-  if (autoPublish && (delivery !== 'review' || env.MOBILE_AUTO_PUBLISH !== 'true'))
+  if (autoPublish && (delivery !== 'review' || env.MOBILE_AUTO_PUBLISH !== 'true') ||
+      firstReview && (autoPublish !== false || env.MOBILE_AUTO_PUBLISH !== 'false'))
     return { error: action('configure_delivery') }
   function run(args, extra = {}) {
     // All untrusted content travels as data, never in the shell or a command name.
@@ -132,7 +144,7 @@ function driver(env, tools, frozen) {
       return playLane(['exec', ...args], { ...scoped(env), ...config }, tools)
     run(args, config)
   }
-  return { dir, cfg, mode, result, android, need, action, run, lane }
+  return { dir, cfg, mode, result, android, firstReview, need, action, run, lane }
 }
 
 async function archive(cfg, env, tools, outcome) {
@@ -152,7 +164,7 @@ async function archive(cfg, env, tools, outcome) {
 export async function build(env, tools) {
   console.log('Verifica del canale autorizzato e della configurazione di firma in corso.')
   const { release } = tools
-  const { error, dir, cfg, mode, result, android, need, action, run, lane } = driver(env, tools)
+  const { error, dir, cfg, mode, result, android, firstReview, need, action, run, lane } = driver(env, tools)
   if (error) return error
   const { delivery, autoPublish, initial } = mode
   const { platform } = cfg
@@ -172,7 +184,7 @@ export async function build(env, tools) {
       env.MOBILE_PLAY_CHECKED !== 'true') throw Error('Missing Play preflight.')
   const drafts = android && initial && env.PLAY_FIRST_DRAFT_ONLY === 'true'
   if (drafts && autoPublish) return action('configure_delivery')
-  if (android && delivery === 'review' && !firstPlayPending && !drafts &&
+  if (android && delivery === 'review' && !firstPlayPending && !drafts && !firstReview &&
       env.PLAY_MANAGED_PUBLISHING !== (autoPublish ? 'false' : 'true'))
     return action('configure_delivery')
 
@@ -216,7 +228,10 @@ export async function build(env, tools) {
   const submit = delivery !== 'artifact' && !firstPlayPending
   const outcome = submit ? { ...result, status: 'packaged', autoPublish } :
     delivery === 'artifact' ? { ...result, status: 'built' } : action('first_upload')
-  await tools.seal(env, outcome)
+  // Bind the first operation to this authenticated handoff. A change to
+  // either setting cannot turn a draft or an old package into a submission.
+  const handoff = submit && (drafts || firstReview) ? { ...outcome, draftOnly: drafts } : outcome
+  await tools.seal(env, handoff)
   appendFileSync(env.GITHUB_OUTPUT, 'sealed=true\n')
   console.log('Cifratura completata. I pacchetti sono pronti per il salvataggio in GitHub Actions.')
   if (delivery === 'artifact') console.log('Preparazione dei pacchetti completata. Nessun invio agli store richiesto.')
@@ -227,10 +242,10 @@ export async function build(env, tools) {
 export async function submit(env, tools) {
   console.log('Controllo delle autorizzazioni per i pacchetti già firmati.')
   const frozen = JSON.parse(readFileSync(join(env.RUNNER_TEMP, 'studio-package.json')))
-  const { error, dir, cfg, mode, result, android, need, action, lane } = driver(env, tools, frozen)
+  const { error, dir, cfg, mode, result, android, firstReview, need, action, lane } = driver(env, tools, frozen)
   // Recheck the environment's current permission ceiling. Never promote a
   // restored artifact when someone changes the default channel between jobs.
-  if (error || frozen.status !== 'packaged' || !['review', 'internal'].includes(mode.delivery)
+  if (error || frozen.status !== 'packaged' || !['review', 'internal'].includes(mode.delivery) || mode.delivery !== frozen.delivery
       || mode.autoPublish !== frozen.autoPublish || cfg.delivery && cfg.delivery !== mode.delivery)
     throw Error('Delivery authorization changed.')
   const { delivery, autoPublish, initial } = mode
@@ -238,8 +253,9 @@ export async function submit(env, tools) {
   if (!android && need(...apiKey) || android && (initial ? need('PLAY_FIRST_UPLOAD_URL', 'PLAY_FIRST_UPLOAD_TOKEN') :
       remoteUpdate ? need('PLAY_FIRST_UPLOAD_URL') : need('PLAY_SERVICE_ACCOUNT_JSON'))) throw Error('Missing store credentials.')
   const drafts = android && initial && env.PLAY_FIRST_DRAFT_ONLY === 'true'
-  if (drafts && autoPublish) throw Error('Drafts only.')
-  if (android && delivery === 'review' && !drafts && env.PLAY_MANAGED_PUBLISHING !== (autoPublish ? 'false' : 'true'))
+  if ((frozen.draftOnly === true && !drafts) || (drafts && autoPublish)) throw Error('Drafts only.')
+  if ((frozen.draftOnly === false) !== firstReview) throw Error('Delivery authorization changed.')
+  if (android && delivery === 'review' && !drafts && !firstReview && env.PLAY_MANAGED_PUBLISHING !== (autoPublish ? 'false' : 'true'))
     throw Error('Check Play publishing settings.')
   if (frozen.appleId) result.appleId = frozen.appleId
   await tools.release('verify', env)
@@ -248,14 +264,17 @@ export async function submit(env, tools) {
   if (android && initial) {
     console.log('Primo caricamento Android e Wear OS. Attesa della ricevuta per entrambi i pacchetti.')
     let response
-    try { response = await tools.firstPlay(cfg, mode, env) } catch { return archive(cfg, env, tools, action('first_upload')) }
+    const settings = Object.fromEntries(['RUNNER_TEMP', 'PLAY_FIRST_UPLOAD_URL', 'PLAY_FIRST_UPLOAD_TOKEN',
+      'MOBILE_DELIVERY', 'PLAY_FIRST_DRAFT_ONLY', 'MOBILE_AUTO_PUBLISH']
+      .map(key => [key, env[key]]))
+    try { response = await tools.firstPlay(cfg, mode, settings) } catch { return archive(cfg, env, tools, action('first_upload')) }
     // Only the protected connector can confirm a stop before either upload.
     // Fail just this job so a retry can reuse both signed packages.
     if (response?.retrySession === true) {
       console.log('Sessione Play scaduta. Rinnova l’accesso e riprova l’invio dei pacchetti già firmati.')
       throw Error('Play session expired before upload.')
     }
-    if (drafts && response?.retryApproval === true && Object.keys(response).length === 1) {
+    if ((drafts || firstReview) && response?.retryApproval === true && Object.keys(response).length === 1) {
       console.log('Controlla l’approvazione IARC nel superadmin. Poi riprova l’invio dei pacchetti già firmati senza ricompilare.')
       throw Error('Missing IARC approval before upload.')
     }
