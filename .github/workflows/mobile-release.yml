@@ -274,6 +274,28 @@ jobs:
           if ! command -v magick && ! command -v convert; then
             sudo apt-get update && sudo apt-get install -y imagemagick
           fi
+      - name: Identifica il primo invio Play dai pacchetti verificati
+        if: inputs.platform == 'android'
+        id: first_play
+        run: |
+          node -e 'const cfg = require(process.env.RUNNER_TEMP + "/studio-release.json")
+            if (cfg.platform !== "android") process.exit(1)
+            console.log("enabled=" + (cfg.firstRelease === true && (!cfg.firstUploaded || cfg.playRebuild === true)))' >> "$GITHUB_OUTPUT"
+      - name: Prepara Chrome e la verifica degli AAB sul runner
+        if: steps.first_play.outputs.enabled == 'true'
+        working-directory: ${{ env.MOBILE_PROJECT_ROOT }}/automation/play-first
+        run: |
+          test -x /usr/bin/google-chrome
+          test -f runner.mjs
+          if ! command -v xvfb-run || ! command -v xauth; then
+            sudo apt-get update && sudo apt-get install -y xvfb xauth
+          fi
+          test -x "$JAVA_HOME_21_X64/bin/java"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          npm ci --omit=dev --ignore-scripts --no-audit --no-fund > /dev/null 2>&1
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 \
+            https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar -o "$RUNNER_TEMP/bundletool.jar"
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/bundletool.jar" | sha256sum --check --status
       - name: Invia i pacchetti già firmati al canale autorizzato
         working-directory: ${{ env.MOBILE_PROJECT_ROOT }}
         env:
@@ -300,7 +322,12 @@ jobs:
           APPLE_DEMO_USER: ${{ secrets.APPLE_DEMO_USER }}
           APPLE_DEMO_PASSWORD: ${{ secrets.APPLE_DEMO_PASSWORD }}
           APPLE_REVIEW_NOTES: ${{ secrets.APPLE_REVIEW_NOTES }}
-        run: node "$GITHUB_WORKSPACE/automation/mobile-runner/build.mjs" submit
+        run: |
+          if [ "${{ steps.first_play.outputs.enabled }}" = true ]; then
+            umask 077
+            exec xvfb-run -a node "$GITHUB_WORKSPACE/automation/mobile-runner/build.mjs" submit
+          fi
+          exec node "$GITHUB_WORKSPACE/automation/mobile-runner/build.mjs" submit
       - name: Registra nel portale l’esito dell’invio
         if: always() && steps.resume.outcome == 'success'
         working-directory: ${{ env.MOBILE_PROJECT_ROOT }}

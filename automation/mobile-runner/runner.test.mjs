@@ -30,7 +30,9 @@ test('source checkout pins one protected revision across a moving branch without
     'frontend/native-runtime.json', 'frontend/public/easytrainer-512.png', 'scripts/mobile/release.mjs', 'scripts/mobile/play-preflight.mjs',
     'fastlane/Fastfile', 'fastlane/store/common/rating.json']
   const exclude = ['api/server.js', 'data/db.json', 'frontend/.env', 'frontend/public/home.png', 'fastlane/metadata/home.txt']
-  for (const file of [...include, ...exclude]) {
+  const worker = ['automation/play-first/runner.mjs', 'automation/play-first/legacy-generic.json', 'automation/play-first/package-lock.json']
+  exclude.push('automation/play-first/worker.test.mjs', 'automation/play-first/interactive/gateway.mjs', 'store-config/encrypted/data.age')
+  for (const file of [...include, ...exclude, ...worker]) {
     const path = join(project, file)
     mkdirSync(dirname(path), { recursive: true })
     writeFileSync(path, 'test')
@@ -68,11 +70,14 @@ test('source checkout pins one protected revision across a moving branch without
   assert.ok(!readFileSync(join(cwd, 'source/.git/config'), 'utf8').includes('AUTHORIZATION'))
   for (const file of include) assert.ok(existsSync(join(cwd, 'source', file)), file)
   for (const file of exclude) assert.ok(!existsSync(join(cwd, 'source', file)), file)
+  for (const file of worker) assert.ok(!existsSync(join(cwd, 'source', file)), file)
   const second = directory(t)
-  await checkout({ ...env, MOBILE_PHASE: 'submit', RUNNER_TEMP: second, GITHUB_WORKSPACE: second }, run, async () => Response.json({ sha: head }))
+  await checkout({ ...env, PLATFORM: 'android', MOBILE_PHASE: 'submit', RUNNER_TEMP: second, GITHUB_WORKSPACE: second }, run, async () => Response.json({ sha: head }))
   assert.equal(readFileSync(join(second, 'source-commit'), 'utf8'), head)
   for (const file of include)
     assert.equal(existsSync(join(second, 'source', file)), /^(scripts|fastlane)\/|native-runtime/.test(file), file)
+  for (const file of worker) assert.ok(existsSync(join(second, 'source', file)), file)
+  for (const file of exclude) assert.ok(!existsSync(join(second, 'source', file)), file)
   const third = directory(t)
   await assert.rejects(checkout({ ...env, RUNNER_TEMP: third, GITHUB_WORKSPACE: third }, run,
     async () => Response.json({ sha: 'f'.repeat(40) })))
@@ -328,7 +333,7 @@ test('a confirmed pre-upload session failure allows retrying just the submission
     PLAY_MANAGED_PUBLISHING: 'true', MOBILE_PHASE: 'package', MOBILE_PLAY_CHECKED: 'true' })
   tools.firstPlay = async () => { phases.push('first'); return { retrySession: true } }
   await assert.rejects(run(), /Play session expired before upload/)
-  assert.deepEqual(phases, ['firebase', 'stage', 'package_app', 'verify', 'seal', 'verify', 'first'])
+  assert.deepEqual(phases, ['firebase', 'stage', 'package_app', 'verify', 'seal', 'verify', 'approve-play-first', 'first'])
   assert.equal(logs.at(-1), 'Sessione Play scaduta. Rinnova l’accesso e riprova l’invio dei pacchetti già firmati.')
   assert.ok(!existsSync(join(env.RUNNER_TEMP, 'studio-result.json')))
   assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), 'sealed=true\n')
@@ -337,7 +342,7 @@ test('a confirmed pre-upload session failure allows retrying just the submission
   env.MOBILE_PHASE = 'submit'
   tools.firstPlay = async () => { phases.push('first'); return { firstUploaded: true, status: 'submitted' } }
   assert.deepEqual(await submit(env, tools), { delivery: 'review', status: 'submitted', firstUploaded: true })
-  assert.deepEqual(phases, ['verify', 'first'])
+  assert.deepEqual(phases, ['verify', 'approve-play-first', 'first'])
 })
 
 test('only an explicit IARC stop on a first Play draft allows retrying submission without rebuilding', async t => {
@@ -349,7 +354,7 @@ test('only an explicit IARC stop on a first Play draft allows retrying submissio
   let receipt = { retryApproval:true }
   tools.firstPlay = async () => { phases.push('first'); return receipt }
   await assert.rejects(run(), /Missing IARC approval before upload/)
-  assert.deepEqual(phases, ['firebase','stage','package_app','verify','seal','verify','first'])
+  assert.deepEqual(phases, ['firebase','stage','package_app','verify','seal','verify','approve-play-first','first'])
   assert.equal(logs.at(-1), 'Controlla l’approvazione IARC nel superadmin. Poi riprova l’invio dei pacchetti già firmati senza ricompilare.')
   assert.ok(!existsSync(join(env.RUNNER_TEMP, 'studio-result.json')))
   assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), 'sealed=true\n')
@@ -358,7 +363,7 @@ test('only an explicit IARC stop on a first Play draft allows retrying submissio
   env.MOBILE_PHASE = 'submit'
   receipt = { issue:'prepare_listing', firstUploaded:true }
   assert.deepEqual(await submit(env, tools), { delivery:'review', issue:'prepare_listing', firstUploaded:true })
-  assert.deepEqual(phases, ['verify','first'])
+  assert.deepEqual(phases, ['verify','approve-play-first','first'])
   for (const [drafts, response] of [
     ['false', { retryApproval:true }],
     ['true', { retryApproval:'true' }],
@@ -652,7 +657,7 @@ if (existsSync(preflight)) test('explicit Play review binds drafts and rechecks 
   await assert.rejects(submit({ ...send, PLAY_FIRST_DRAFT_ONLY: undefined }, tools), /authorization/)
   assert.deepEqual(phases, [])
   assert.deepEqual(await submit(send, tools), { delivery: 'review', issue: 'prepare_listing', firstUploaded: true })
-  assert.deepEqual(phases, ['verify', 'first'])
+  assert.deepEqual(phases, ['verify', 'approve-play-first', 'first'])
 
   phases.length = 0
   delete env.MOBILE_PLAY_CHECKED
@@ -735,15 +740,15 @@ if (existsSync(preflight)) test('one environment supports sealed first Play revi
     }, env.RUNNER_TEMP)
   }
   assert.deepEqual(await submit(send, tools), { delivery: 'review', status: 'submitted', firstUploaded: true })
-  assert.deepEqual(phases, ['verify', 'POST', '1'])
+  assert.deepEqual(phases, ['verify', 'approve-play-first', 'POST', '1'])
   assert.deepEqual(received, [{ RUNNER_TEMP: env.RUNNER_TEMP, PLAY_FIRST_UPLOAD_URL: env.PLAY_FIRST_UPLOAD_URL,
-    PLAY_FIRST_UPLOAD_TOKEN: env.PLAY_FIRST_UPLOAD_TOKEN, MOBILE_DELIVERY: env.MOBILE_DELIVERY,
+    PLAY_FIRST_UPLOAD_TOKEN: env.PLAY_FIRST_UPLOAD_TOKEN, PLAY_FIRST_APPROVAL: 'google-services.json', MOBILE_DELIVERY: env.MOBILE_DELIVERY,
     MOBILE_AUTO_PUBLISH: 'false', PLAY_FIRST_DRAFT_ONLY: 'false' }])
   phases.length = 0
   writeFileSync(snapshot, JSON.stringify({ ...cfg, firstUploaded: true, playRebuild: true }))
   assert.throws(() => legacyPlay({ ...env, RELEASE_ID: cfg.id }), /Missing Play preflight/)
   assert.deepEqual(await submit(send, tools), { delivery: 'review', status: 'submitted', firstUploaded: true })
-  assert.deepEqual(phases, ['verify', 'approve-play-rebuild', 'POST', '1'])
+  assert.deepEqual(phases, ['verify', 'approve-play-rebuild', 'approve-play-first', 'POST', '1'])
   assert.ok(received.pop().PLAY_REBUILD_APPROVAL)
   tools.firstPlay = async () => ({ retryResume: true })
   await assert.rejects(submit(send, tools), /verify the saved drafts/)
@@ -865,6 +870,11 @@ test('the Actions workflow uploads only sealed ciphertext and never invokes the 
   assert.doesNotMatch(pack, /PLAY_SERVICE_ACCOUNT_JSON|ASC_KEY_BASE64|APPLE_DEMO_|output\/\*\.(ipa|aab)/)
   assert.match(send, /APPLE_DEMO_BUNDLE: .*secrets.APPLE_DEMO_BUNDLE/)
   assert.match(send, /needs: build/)
+  assert.match(send, /if: steps.first_play.outputs.enabled == 'true'/)
+  assert.match(send, /npm ci --omit=dev --ignore-scripts/)
+  assert.match(send, /sha256sum --check --status/)
+  assert.match(send, /xvfb-run -a node/)
+  assert.doesNotMatch(pack, /xvfb-run|bundletool-all/)
   assert.match(send, /actions\/download-artifact@\w+/)
   assert.match(send, /artifact-ids: .*needs.build.outputs.artifact/)
   assert.doesNotMatch(send, /IOS_DISTRIBUTION|IOS_PROFILE_KEY|ANDROID_KEYSTORE|MATCH_PASSWORD|setup-java|build.mjs" package/)

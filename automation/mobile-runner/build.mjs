@@ -268,6 +268,7 @@ export async function submit(env, tools) {
       'MOBILE_DELIVERY', 'PLAY_FIRST_DRAFT_ONLY', 'MOBILE_AUTO_PUBLISH']
       .map(key => [key, env[key]]))
     if (cfg.playRebuild === true) settings.PLAY_REBUILD_APPROVAL = await tools.release('approve-play-rebuild', env)
+    settings.PLAY_FIRST_APPROVAL = await tools.release('approve-play-first', env)
     try { response = await tools.firstPlay(cfg, mode, settings) } catch {
       if (firstReview || drafts) throw Error('Play delivery interrupted. Check the original receipt before retrying.')
       return archive(cfg, env, tools, action('first_upload'))

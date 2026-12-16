@@ -54,6 +54,10 @@ export async function checkout(env = process.env, git = execFileSync, request = 
     '/scripts/prepare-studio-app.mjs',
   ]
   git('git', ['sparse-checkout', 'set', '--no-cone', ...native, '/frontend/native-runtime.json',
+    ...(env.MOBILE_PHASE === 'submit' && env.PLATFORM === 'android' ? [
+      '/automation/play-first/*.mjs', '!/automation/play-first/*.test.mjs',
+      '/automation/play-first/package*.json', '/automation/play-first/legacy-generic.json',
+    ] : []),
     '/scripts/mobile/', '/fastlane/Fastfile', '/fastlane/Gemfile*', '/fastlane/*.rb', '/fastlane/store/'], source)
   git('git', ['checkout', '--detach', sha], source)
   if (rev('HEAD') !== sha) throw Error('Missing source revision.')
