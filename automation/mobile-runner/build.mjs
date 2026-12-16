@@ -49,7 +49,7 @@ function playDelivery(env) {
     // The protected plan checks the publishing settings again in both jobs.
     if (cfg.delivery !== 'review' || cfg.autoPublish !== false) throw Error('Invalid Play request.')
     if (cfg.firstRelease === false && cfg.firstUploaded === true) return 'update'
-    if (cfg.firstRelease !== true || cfg.firstUploaded !== false || !['true', 'false'].includes(env.PLAY_FIRST_DRAFT_ONLY))
+    if (cfg.firstRelease !== true || (cfg.firstUploaded !== false && !(cfg.playRebuild === true && cfg.firstUploaded === true && cfg.build > 1)) || !['true', 'false'].includes(env.PLAY_FIRST_DRAFT_ONLY))
       throw Error('Invalid Play release state.')
   } else if (cfg.firstRelease === false || cfg.firstUploaded === true) return 'update'
   if (env.PLAY_FIRST_DRAFT_ONLY === 'true' && cfg.autoPublish) throw Error('Drafts only.')
@@ -267,7 +267,13 @@ export async function submit(env, tools) {
     const settings = Object.fromEntries(['RUNNER_TEMP', 'PLAY_FIRST_UPLOAD_URL', 'PLAY_FIRST_UPLOAD_TOKEN',
       'MOBILE_DELIVERY', 'PLAY_FIRST_DRAFT_ONLY', 'MOBILE_AUTO_PUBLISH']
       .map(key => [key, env[key]]))
-    try { response = await tools.firstPlay(cfg, mode, settings) } catch { return archive(cfg, env, tools, action('first_upload')) }
+    if (cfg.playRebuild === true) settings.PLAY_REBUILD_APPROVAL = await tools.release('approve-play-rebuild', env)
+    try { response = await tools.firstPlay(cfg, mode, settings) } catch {
+      if (firstReview || drafts) throw Error('Play delivery interrupted. Check the original receipt before retrying.')
+      return archive(cfg, env, tools, action('first_upload'))
+    }
+    if ((firstReview || drafts) && response?.retryResume === true && Object.keys(response).length === 1)
+      throw Error('Play delivery interrupted. Retry to verify the saved drafts.')
     // Only the protected connector can confirm a stop before either upload.
     // Fail just this job so a retry can reuse both signed packages.
     if (response?.retrySession === true) {

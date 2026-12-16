@@ -739,6 +739,14 @@ if (existsSync(preflight)) test('one environment supports sealed first Play revi
   assert.deepEqual(received, [{ RUNNER_TEMP: env.RUNNER_TEMP, PLAY_FIRST_UPLOAD_URL: env.PLAY_FIRST_UPLOAD_URL,
     PLAY_FIRST_UPLOAD_TOKEN: env.PLAY_FIRST_UPLOAD_TOKEN, MOBILE_DELIVERY: env.MOBILE_DELIVERY,
     MOBILE_AUTO_PUBLISH: 'false', PLAY_FIRST_DRAFT_ONLY: 'false' }])
+  phases.length = 0
+  writeFileSync(snapshot, JSON.stringify({ ...cfg, firstUploaded: true, playRebuild: true }))
+  assert.throws(() => legacyPlay({ ...env, RELEASE_ID: cfg.id }), /Missing Play preflight/)
+  assert.deepEqual(await submit(send, tools), { delivery: 'review', status: 'submitted', firstUploaded: true })
+  assert.deepEqual(phases, ['verify', 'approve-play-rebuild', 'POST', '1'])
+  assert.ok(received.pop().PLAY_REBUILD_APPROVAL)
+  tools.firstPlay = async () => ({ retryResume: true })
+  await assert.rejects(submit(send, tools), /verify the saved drafts/)
   // The same protected settings must route the next published app through
   // Fastlane, without a Chrome preflight or a second call to the connector.
   phases.length = 0
