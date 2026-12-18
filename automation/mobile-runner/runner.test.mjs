@@ -161,6 +161,8 @@ test('only an automatic first Play delivery selects the session step and no priv
     [review, explicit, true, /Primo caricamento automatico/],
     [review, { ...explicit, PLAY_FIRST_DRAFT_ONLY: 'false' }, true, /Primo caricamento automatico/],
     [{ ...review, ...published }, explicit, false, /Aggiornamento tramite API Google Play/],
+    [{ ...review, firstUploaded: true, replacePlayBuild: 2, build: 4 },
+      { ...explicit, PLAY_FIRST_DRAFT_ONLY: 'false' }, false, /Aggiornamento tramite API Google Play/],
     [{ delivery: 'internal' }, {}, true, /Primo caricamento automatico/],
     [{ firstUploaded: true }, {}, false, /Aggiornamento tramite API Google Play/],
     [{ firstRelease: false }, {}, false, /Aggiornamento tramite API Google Play/],
@@ -180,6 +182,8 @@ test('only an automatic first Play delivery selects the session step and no priv
     assert.equal(child.output, '')
   }
   for (const [patch, settings] of [[{ firstUploaded: true }], [{ firstRelease: false }],
+    [{ firstUploaded: true, replacePlayBuild: 2, build: 4 }],
+    [{ firstUploaded: true, replacePlayBuild: 4, build: 4 }, { PLAY_FIRST_DRAFT_ONLY: 'false' }],
     [{ delivery: 'internal' }], [{ autoPublish: true }], [{ autoPublish: undefined }],
     [{ ...published, autoPublish: true }], [{}, { PLAY_FIRST_DRAFT_ONLY: '' }]]) {
     const child = run({ ...review, ...patch }, { ...explicit, ...settings })
@@ -378,6 +382,30 @@ test('only an explicit IARC stop on a first Play draft allows retrying submissio
   assert.equal(logs.filter(line => line.includes('IARC')).length, 1)
   for (const value of [cfg.bundle, env.RUNNER_TEMP, env.PLAY_FIRST_UPLOAD_TOKEN, 'private-error'])
     assert.ok(!logs.join(' ').includes(value))
+})
+
+test('a submitted first review is replaced by direct Fastlane only after renewed delivery checks', async t => {
+  const { cfg, env, tools, run, phases } = fixture(t)
+  Object.assign(cfg, { firstRelease: true, firstUploaded: true, replacePlayBuild: 2, build: 4,
+    delivery: 'review', autoPublish: false, bundle: 'it.easytrainer.example' })
+  Object.assign(env, { MOBILE_DELIVERY: 'play_explicit_review', MOBILE_AUTO_PUBLISH: 'false',
+    PLAY_FIRST_DRAFT_ONLY: 'false', PLAY_MANAGED_PUBLISHING: 'false', MOBILE_PHASE: 'package' })
+  tools.plan = () => ({ delivery: 'review', initial: false, autoPublish: false, firstPlayReplacement: true })
+  if (existsSync(preflight)) tools.plan = (await import('../../scripts/mobile/release.mjs')).plan
+  const file = join(env.RUNNER_TEMP, 'studio-play.json')
+  writeFileSync(file, JSON.stringify({ status: 'submitted' }))
+  tools.playReviewReady = async () => { phases.push('access'); return true }
+  assert.deepEqual(await run(), { delivery: 'review', status: 'submitted', firstUploaded: true })
+  assert.deepEqual(phases, ['firebase', 'stage', 'package_app', 'verify', 'seal', 'verify', 'access', 'submit_app'])
+  phases.length = 0
+  for (const patch of [{ PLAY_FIRST_DRAFT_ONLY: 'true' }, { MOBILE_AUTO_PUBLISH: 'true' }, { PLAY_UPDATE_TOKEN: 'other' }])
+    await assert.rejects(submit({ ...env, ...patch }, tools), /authorization/)
+  assert.deepEqual(phases, [])
+  writeFileSync(file, JSON.stringify({ issue: 'review_issue' }))
+  assert.equal((await submit(env, tools)).issue, 'review_issue')
+  tools.playReviewReady = async () => false
+  assert.equal((await submit(env, tools)).issue, 'prepare_listing')
+  assert.equal(phases.at(-1), 'verify')
 })
 
 test('updates require managed publishing and a valid snapshot immediately before upload', async t => {

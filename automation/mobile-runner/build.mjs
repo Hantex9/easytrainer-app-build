@@ -36,6 +36,13 @@ function checkPlayPackage(cfg, env) {
   }
 }
 
+function replacement(cfg) {
+  return cfg.platform === 'android' && cfg.delivery === 'review' && cfg.firstUploaded === true &&
+    cfg.playRebuild === undefined && typeof cfg.firstRelease === 'boolean' &&
+    Number.isInteger(cfg.replacePlayBuild) && cfg.replacePlayBuild > 0 &&
+    Number.isInteger(cfg.build) && cfg.build > cfg.replacePlayBuild && cfg.build < 1000000000
+}
+
 // Read the claimed snapshot without store credentials. Only the boolean
 // deciding whether to start the session step may leave this process.
 function playDelivery(env) {
@@ -44,6 +51,11 @@ function playDelivery(env) {
   checkPlayPackage(cfg, env)
   const explicitPlay = env.MOBILE_DELIVERY === 'play_explicit_review'
   const delivery = cfg.delivery || (explicitPlay ? 'artifact' : env.MOBILE_DELIVERY || 'artifact')
+  if (cfg.replacePlayBuild !== undefined) {
+    if (!replacement(cfg) || (cfg.firstRelease && (!explicitPlay || env.PLAY_FIRST_DRAFT_ONLY !== 'false' || cfg.autoPublish !== false)))
+      throw Error('Invalid Play replacement.')
+    return 'update'
+  }
   if (delivery === 'artifact') return 'artifact'
   if (explicitPlay) {
     // The protected plan checks the publishing settings again in both jobs.
@@ -116,10 +128,18 @@ function driver(env, tools, frozen) {
   const { bundle, platform } = cfg
   const result = { delivery }
   const android = platform === 'android'
+  const action = issue => ({ ...result, issue })
+  // An already submitted first release uses the API, with the original
+  // standard publishing policy. Drafts still go through the first-upload job.
+  if (mode.firstPlayReplacement && (!replacement(cfg) || !cfg.firstRelease || env.MOBILE_DELIVERY !== 'play_explicit_review' ||
+      env.PLAY_FIRST_DRAFT_ONLY !== 'false' || env.MOBILE_AUTO_PUBLISH !== 'false' || autoPublish !== false || cfg.autoPublish !== false))
+    return { error: action('configure_delivery') }
+  if (cfg.replacePlayBuild !== undefined && (!replacement(cfg) || mode.initial !== false || delivery !== 'review' ||
+      env.PLAY_UPDATE_TOKEN || (cfg.firstRelease && mode.firstPlayReplacement !== true)))
+    return { error: action('configure_delivery') }
   const firstReview = android && mode.initial === true && delivery === 'review' &&
     env.MOBILE_DELIVERY === 'play_explicit_review' && env.PLAY_FIRST_DRAFT_ONLY === 'false'
   const need = (...keys) => keys.some(k => !env[k])
-  const action = issue => ({ ...result, issue })
   if (autoPublish && (delivery !== 'review' || env.MOBILE_AUTO_PUBLISH !== 'true') ||
       firstReview && (autoPublish !== false || env.MOBILE_AUTO_PUBLISH !== 'false'))
     return { error: action('configure_delivery') }
@@ -184,7 +204,7 @@ export async function build(env, tools) {
       env.MOBILE_PLAY_CHECKED !== 'true') throw Error('Missing Play preflight.')
   const drafts = android && initial && env.PLAY_FIRST_DRAFT_ONLY === 'true'
   if (drafts && autoPublish) return action('configure_delivery')
-  if (android && delivery === 'review' && !firstPlayPending && !drafts && !firstReview &&
+  if (android && delivery === 'review' && !firstPlayPending && !drafts && !firstReview && !mode.firstPlayReplacement &&
       env.PLAY_MANAGED_PUBLISHING !== (autoPublish ? 'false' : 'true'))
     return action('configure_delivery')
 
@@ -255,7 +275,8 @@ export async function submit(env, tools) {
   const drafts = android && initial && env.PLAY_FIRST_DRAFT_ONLY === 'true'
   if ((frozen.draftOnly === true && !drafts) || (drafts && autoPublish)) throw Error('Drafts only.')
   if ((frozen.draftOnly === false) !== firstReview) throw Error('Delivery authorization changed.')
-  if (android && delivery === 'review' && !drafts && !firstReview && env.PLAY_MANAGED_PUBLISHING !== (autoPublish ? 'false' : 'true'))
+  if (android && delivery === 'review' && !drafts && !firstReview && !mode.firstPlayReplacement &&
+      env.PLAY_MANAGED_PUBLISHING !== (autoPublish ? 'false' : 'true'))
     throw Error('Check Play publishing settings.')
   if (frozen.appleId) result.appleId = frozen.appleId
   await tools.release('verify', env)
@@ -320,6 +341,7 @@ export async function submit(env, tools) {
     [...apiKey, 'APPLE_SHARED_METADATA', ...demo])
   if (android) {
     const play = JSON.parse(readFileSync(join(dir, 'studio-play.json')))
+    if (play.issue === 'review_issue' && cfg.replacePlayBuild) return action(play.issue)
     if (play.issue === 'prepare_listing') return action(play.issue)
     if (play.issue || play.status !== expected) throw Error('Missing upload receipt.')
     completed?.()
